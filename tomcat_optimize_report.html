@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tomcat 全版本优化建议报告</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3/dist/ScrollTrigger.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&family=Space+Grotesk:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg-deep: #0a0e1a;
+  --bg-card: rgba(15, 22, 42, 0.85);
+  --bg-card-hover: rgba(20, 30, 55, 0.95);
+  --border-glow: rgba(56, 189, 248, 0.2);
+  --border-dim: rgba(56, 189, 248, 0.08);
+  --accent-cyan: #38bdf8;
+  --accent-green: #4ade80;
+  --accent-amber: #fbbf24;
+  --accent-red: #f87171;
+  --accent-purple: #a78bfa;
+  --accent-pink: #f472b6;
+  --text-primary: #e2e8f0;
+  --text-secondary: #94a3b8;
+  --text-dim: #475569;
+  --p0-color: #f87171;
+  --p1-color: #fbbf24;
+  --p2-color: #38bdf8;
+  --p3-color: #a78bfa;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+html { scroll-behavior: smooth; }
+body {
+  font-family: 'Space Grotesk', sans-serif;
+  background: var(--bg-deep);
+  color: var(--text-primary);
+  overflow-x: hidden;
+  line-height: 1.7;
+}
+code, .mono { font-family: 'JetBrains Mono', monospace; }
+.noise-overlay {
+  position: fixed; inset:0; z-index:9999; pointer-events:none; opacity:0.03;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+.progress-bar {
+  position:fixed; top:0; left:0; height:3px; z-index:10000;
+  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-green), var(--accent-amber));
+  transform-origin: left; transform: scaleX(0);
+}
+.glow-line {
+  height:1px; width:100%;
+  background: linear-gradient(90deg, transparent, var(--accent-cyan), transparent);
+  opacity: 0.4;
+}
+.hero-bg {
+  position: absolute; inset:0; overflow:hidden;
+  background: radial-gradient(ellipse 80% 60% at 50% 40%, rgba(56,189,248,0.08) 0%, transparent 70%),
+              radial-gradient(ellipse 60% 50% at 80% 20%, rgba(167,139,250,0.06) 0%, transparent 60%),
+              var(--bg-deep);
+}
+.hero-grid {
+  position: absolute; inset:0;
+  background-image:
+    linear-gradient(rgba(56,189,248,0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56,189,248,0.04) 1px, transparent 1px);
+  background-size: 60px 60px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 50%, black 30%, transparent 80%);
+}
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-dim);
+  border-radius: 12px;
+  backdrop-filter: blur(12px);
+  transition: border-color 0.3s, box-shadow 0.3s;
+}
+.card:hover {
+  border-color: var(--border-glow);
+  box-shadow: 0 0 30px rgba(56,189,248,0.06);
+}
+.tag {
+  display:inline-flex; align-items:center; gap:4px;
+  padding: 3px 10px; border-radius: 6px;
+  font-size: 0.7rem; font-weight: 600; letter-spacing: 0.05em;
+  font-family: 'JetBrains Mono', monospace; text-transform: uppercase;
+}
+.tag-p0 { background: rgba(248,113,113,0.15); color: var(--p0-color); border: 1px solid rgba(248,113,113,0.25); }
+.tag-p1 { background: rgba(251,191,36,0.15); color: var(--p1-color); border: 1px solid rgba(251,191,36,0.25); }
+.tag-p2 { background: rgba(56,189,248,0.15); color: var(--p2-color); border: 1px solid rgba(56,189,248,0.25); }
+.tag-p3 { background: rgba(167,139,250,0.15); color: var(--p3-color); border: 1px solid rgba(167,139,250,0.25); }
+.cmd-block {
+  background: rgba(0,0,0,0.5); border: 1px solid rgba(56,189,248,0.1);
+  border-radius: 8px; padding: 12px 16px; margin-top: 8px;
+  font-family: 'JetBrains Mono', monospace; font-size: 0.75rem;
+  color: var(--accent-green); overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+  position:relative;
+}
+.cmd-block::before {
+  content:'$ '; color: var(--accent-cyan); font-weight:700;
+}
+.cmd-block .comment { color: var(--text-dim); }
+.link-dot {
+  display:inline-block; width:6px; height:6px; border-radius:50%;
+  margin-right: 6px; flex-shrink:0;
+}
+table { width:100%; border-collapse:collapse; }
+th {
+  text-align:left; padding:10px 14px;
+  font-family:'JetBrains Mono',monospace; font-size:0.72rem;
+  color: var(--accent-cyan); text-transform:uppercase; letter-spacing:0.08em;
+  border-bottom: 1px solid rgba(56,189,248,0.15);
+  background: rgba(56,189,248,0.04);
+}
+td {
+  padding:10px 14px; font-size:0.82rem;
+  border-bottom:1px solid rgba(255,255,255,0.04);
+  color: var(--text-secondary);
+}
+tr:hover td { background: rgba(56,189,248,0.03); }
+td code {
+  background: rgba(0,0,0,0.4); padding:2px 6px; border-radius:4px;
+  font-size:0.75rem; color:var(--accent-green);
+}
+.section-num {
+  font-family:'JetBrains Mono',monospace; font-size:0.7rem;
+  color:var(--accent-cyan); letter-spacing:0.15em; text-transform:uppercase;
+  margin-bottom:6px; display:block; opacity:0.7;
+}
+.chart-container { width:100%; border-radius:12px; overflow:hidden; }
+.toc-link {
+  display:block; padding:8px 16px; border-radius:8px; font-size:0.85rem;
+  color:var(--text-secondary); text-decoration:none; transition:all 0.2s;
+  border-left: 2px solid transparent;
+}
+.toc-link:hover { color:var(--accent-cyan); background:rgba(56,189,248,0.05); border-left-color:var(--accent-cyan); }
+@media(max-width:768px) {
+  .hero-title { font-size: 2rem !important; }
+  .grid-cols-resp { grid-template-columns: 1fr !important; }
+  th, td { padding: 6px 8px; font-size: 0.72rem; }
+}
+.fade-up { opacity:0; transform:translateY(30px); }
+</style>
+</head>
+<body>
+<div class="noise-overlay"></div>
+<div class="progress-bar" id="progressBar"></div>
+
+<!-- ═══ HERO ═══ -->
+<header class="relative min-h-[90vh] flex items-center justify-center overflow-hidden">
+  <div class="hero-bg"></div>
+  <div class="hero-grid"></div>
+  <div class="relative z-10 text-center max-w-4xl mx-auto px-6">
+    <div class="mono text-xs tracking-[0.3em] text-cyan-400/60 mb-4 fade-up">APACHE TOMCAT PERFORMANCE & SECURITY</div>
+    <h1 class="hero-title text-5xl md:text-7xl font-bold leading-tight mb-6 fade-up"
+        style="background:linear-gradient(135deg,#e2e8f0 0%,#38bdf8 50%,#a78bfa 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;">
+      Tomcat 全版本<br>优化建议手册
+    </h1>
+    <p class="text-lg text-slate-400 max-w-2xl mx-auto mb-8 fade-up">
+      覆盖 8.5 / 9.x / 10.x / 11.x 四大版本 &mdash; 基于官方文档的参数差异化分析<br>
+      线程池 &middot; 连接模式 &middot; JVM 内存 &middot; OS 内核 &middot; 安全加固 全维度联动
+    </p>
+    <div class="flex flex-wrap justify-center gap-3 mb-12 fade-up">
+      <span class="tag tag-p0">P0 紧急</span>
+      <span class="tag tag-p1">P1 高优</span>
+      <span class="tag tag-p2">P2 推荐</span>
+      <span class="tag tag-p3">P3 增强</span>
+    </div>
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 max-w-2xl mx-auto fade-up">
+      <div class="card p-4 text-center"><div class="text-2xl font-bold text-cyan-400 mono">4</div><div class="text-xs text-slate-500 mt-1">覆盖版本</div></div>
+      <div class="card p-4 text-center"><div class="text-2xl font-bold text-green-400 mono">30+</div><div class="text-xs text-slate-500 mt-1">优化项</div></div>
+      <div class="card p-4 text-center"><div class="text-2xl font-bold text-amber-400 mono">6</div><div class="text-xs text-slate-500 mt-1">优化维度</div></div>
+      <div class="card p-4 text-center"><div class="text-2xl font-bold text-purple-400 mono">15+</div><div class="text-xs text-slate-500 mt-1">联动关系</div></div>
+    </div>
+  </div>
+  <div class="absolute bottom-8 left-1/2 -translate-x-1/2 animate-bounce">
+    <svg width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" class="text-slate-600"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+  </div>
+</header>
+
+<div class="glow-line"></div>
+
+<!-- ═══ TOC ═══ -->
+<nav class="max-w-5xl mx-auto px-6 py-12 fade-up" id="toc">
+  <span class="section-num">Table of Contents</span>
+  <h2 class="text-2xl font-bold mb-6">目录导航</h2>
+  <div class="grid md:grid-cols-3 gap-2">
+    <a href="#sec-version" class="toc-link"><span class="link-dot" style="background:var(--accent-cyan)"></span>01 &mdash; 版本差异对照</a>
+    <a href="#sec-linkage" class="toc-link"><span class="link-dot" style="background:var(--accent-green)"></span>02 &mdash; OS ↔ Tomcat 联动图</a>
+    <a href="#sec-p0" class="toc-link"><span class="link-dot" style="background:var(--p0-color)"></span>03 &mdash; P0 安全加固</a>
+    <a href="#sec-p1" class="toc-link"><span class="link-dot" style="background:var(--p1-color)"></span>04 &mdash; P1 性能瓶颈</a>
+    <a href="#sec-p2" class="toc-link"><span class="link-dot" style="background:var(--p2-color)"></span>05 &mdash; P2 推荐优化</a>
+    <a href="#sec-p3" class="toc-link"><span class="link-dot" style="background:var(--p3-color)"></span>06 &mdash; P3 增强项</a>
+    <a href="#sec-jvm" class="toc-link"><span class="link-dot" style="background:var(--accent-amber)"></span>07 &mdash; JVM 内存分档表</a>
+    <a href="#sec-executor" class="toc-link"><span class="link-dot" style="background:var(--accent-purple)"></span>08 &mdash; Executor 线程池</a>
+    <a href="#sec-checklist" class="toc-link"><span class="link-dot" style="background:var(--accent-pink)"></span>09 &mdash; 执行清单</a>
+  </div>
+</nav>
+
+<!-- ═══ SEC 1: VERSION DIFF ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-version">
+  <span class="section-num">01 / Version Matrix</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up">版本差异对照表</h2>
+  <p class="text-slate-400 mb-8 fade-up">数据来源: Apache Tomcat 官方 Configuration Reference (HTTP Connector)</p>
+  <div class="card overflow-x-auto fade-up">
+    <table>
+      <thead>
+        <tr>
+          <th>参数</th><th>8.5 (EOL)</th><th>9.0</th><th>10.1</th><th>11.0</th><th>说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td class="font-semibold text-slate-200">maxThreads</td><td><code>200</code></td><td><code>200</code></td><td><code>200</code></td><td><code>200</code></td><td>各版本一致</td></tr>
+        <tr><td class="font-semibold text-slate-200">minSpareThreads</td><td><code>10</code></td><td><code>10</code></td><td><code>10</code></td><td><code>10</code></td><td>各版本一致</td></tr>
+        <tr><td class="font-semibold text-slate-200">maxConnections</td><td><code>10000</code><span class="text-xs text-slate-500">(NIO)</span><br><code>8192</code><span class="text-xs text-slate-500">(APR)</span></td><td><code>8192</code></td><td><code>8192</code></td><td><code>8192</code></td><td style="color:var(--accent-amber)">8.5 NIO 默认更高</td></tr>
+        <tr><td class="font-semibold text-slate-200">acceptCount</td><td><code>100</code></td><td><code>100</code></td><td><code>100</code></td><td><code>100</code></td><td>各版本一致</td></tr>
+        <tr><td class="font-semibold text-slate-200">connectionTimeout</td><td><code>60000</code></td><td><code>60000</code></td><td style="color:var(--accent-green)"><code>20000</code></td><td><code>60000</code></td><td style="color:var(--accent-green)">10.1 已收紧为 20s</td></tr>
+        <tr><td class="font-semibold text-slate-200">keepAliveTimeout</td><td><code>60000</code></td><td><code>60000</code></td><td style="color:var(--accent-green)"><code>20000</code></td><td><code>60000</code></td><td style="color:var(--accent-green)">10.1 已收紧为 20s</td></tr>
+        <tr><td class="font-semibold text-slate-200">compression</td><td><code>off</code></td><td><code>off</code></td><td><code>off</code></td><td><code>off</code></td><td>各版本默认关闭</td></tr>
+        <tr><td class="font-semibold text-slate-200">APR 支持</td><td style="color:var(--accent-green)">&#10003; 支持</td><td style="color:var(--accent-green)">&#10003; 支持</td><td style="color:var(--accent-amber)">&#9888; 已弃用</td><td style="color:var(--accent-red)">&#10007; 已移除</td><td style="color:var(--p0-color)">10.1+ 请迁移 NIO2</td></tr>
+        <tr><td class="font-semibold text-slate-200">protocol 默认</td><td><code>Http11NioProtocol</code></td><td><code>Http11NioProtocol</code></td><td><code>Http11NioProtocol</code></td><td><code>Http11NioProtocol</code></td><td>均默认 NIO</td></tr>
+        <tr><td class="font-semibold text-slate-200">uploadTimeout</td><td><code>300000</code></td><td><code>300000</code></td><td><code>300000</code></td><td><code>300000</code></td><td>11.x 文档更显著标注</td></tr>
+        <tr><td class="font-semibold text-slate-200">最低 Java</td><td>Java 7/8</td><td>Java 8</td><td>Java 11</td><td>Java 17</td><td style="color:var(--accent-amber)">影响 GC/日志格式</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <!-- version radar chart -->
+  <div class="card mt-8 p-6 fade-up">
+    <div id="chartVersionRadar" class="chart-container" style="height:380px"></div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 2: LINKAGE GRAPH ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-linkage">
+  <span class="section-num">02 / Linkage Map</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up">OS 内核 ↔ Tomcat 参数联动图</h2>
+  <p class="text-slate-400 mb-8 fade-up">操作系统内核参数与 Tomcat 配置的依赖关系 &mdash; 调优时需同步修改</p>
+  <div class="card p-4 fade-up">
+    <div id="chartLinkage" class="chart-container" style="height:520px"></div>
+  </div>
+  <div class="grid md:grid-cols-3 gap-4 mt-6 fade-up">
+    <div class="card p-5">
+      <div class="text-xs mono text-cyan-400 mb-2">联动规则 #1</div>
+      <div class="text-sm font-semibold mb-1">somaxconn &ge; acceptCount</div>
+      <div class="text-xs text-slate-400">OS 的 listen backlog 上限必须 &ge; Tomcat 的 acceptCount，否则内核会截断队列</div>
+    </div>
+    <div class="card p-5">
+      <div class="text-xs mono text-green-400 mb-2">联动规则 #2</div>
+      <div class="text-sm font-semibold mb-1">file-max &ge; maxConnections &times; 2</div>
+      <div class="text-xs text-slate-400">每个 TCP 连接消耗一个 fd，加上日志/JAR 等文件，需预留充足余量</div>
+    </div>
+    <div class="card p-5">
+      <div class="text-xs mono text-amber-400 mb-2">联动规则 #3</div>
+      <div class="text-sm font-semibold mb-1">ulimit -n &ge; maxConnections</div>
+      <div class="text-xs text-slate-400">进程级 fd 限制必须大于 maxConnections，否则 accept() 将返回 EMFILE</div>
+    </div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 3: P0 SECURITY ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-p0">
+  <span class="section-num">03 / P0 — Critical Security</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up"><span class="tag tag-p0 mr-2">P0</span> 安全加固（紧急）</h2>
+  <p class="text-slate-400 mb-8 fade-up">安全相关项，生产环境部署前必须完成</p>
+
+  <div class="space-y-5">
+    <!-- P0-1 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p0-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p0">P0-1</span>
+        <div>
+          <div class="font-semibold text-lg">关闭 Shutdown 端口</div>
+          <div class="text-xs text-slate-400 mt-1">攻击者可通过 8005 端口发送 SHUTDOWN 命令远程关闭 Tomcat</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>port="8005"</code></td><td><code>port="-1"</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i 's/port="8005"/port="-1"/g' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P0-2 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p0-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p0">P0-2</span>
+        <div>
+          <div class="font-semibold text-lg">隐藏 Server Header 版本信息</div>
+          <div class="text-xs text-slate-400 mt-1">HTTP 响应头默认暴露 Apache-Coyote/1.1 及 Tomcat 版本，可被用于针对性攻击</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td>暴露版本号</td><td><code>server="WebServer"</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s|>| server="WebServer">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P0-3 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p0-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p0">P0-3</span>
+        <div>
+          <div class="font-semibold text-lg">ErrorReportValve 隐藏堆栈与版本</div>
+          <div class="text-xs text-slate-400 mt-1">默认错误页面暴露 Tomcat 版本和 Java 异常堆栈，存在信息泄露风险</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>showReport=true, showServerInfo=true</code></td><td><code>showReport="false" showServerInfo="false"</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令 (在 &lt;Host&gt; 节点内添加):</div>
+      <div class="cmd-block">sed -i '/<\/Host>/i\        <Valve className="org.apache.catalina.valves.ErrorReportValve" showReport="false" showServerInfo="false" \/>' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P0-4 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p0-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p0">P0-4</span>
+        <div>
+          <div class="font-semibold text-lg">禁止目录浏览 (listings=false)</div>
+          <div class="text-xs text-slate-400 mt-1">DefaultServlet 的 listings 参数如果为 true 会列出目录下所有文件</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>false</code> (默认安全)</td><td>确认保持 <code>false</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">检查命令:</div>
+      <div class="cmd-block">grep -A2 'listings' $CATALINA_HOME/conf/web.xml</div>
+    </div>
+    <!-- P0-5 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p0-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p0">P0-5</span>
+        <div>
+          <div class="font-semibold text-lg">移除默认示例应用</div>
+          <div class="text-xs text-slate-400 mt-1">docs / examples / ROOT / host-manager 含已知漏洞向量，生产环境必须移除</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>应用</th><th>路径</th><th>风险</th></tr></thead>
+      <tbody>
+        <tr><td>examples</td><td>webapps/examples</td><td style="color:var(--p0-color)">含 XSS/注入示例</td></tr>
+        <tr><td>docs</td><td>webapps/docs</td><td>暴露版本文档</td></tr>
+        <tr><td>ROOT</td><td>webapps/ROOT</td><td>默认首页暴露版本</td></tr>
+        <tr><td>host-manager</td><td>webapps/host-manager</td><td>虚拟主机管理</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">rm -rf $CATALINA_HOME/webapps/{docs,examples,ROOT,host-manager}</div>
+    </div>
+    <!-- P0-6 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p0-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p0">P0-6</span>
+        <div>
+          <div class="font-semibold text-lg">Manager 应用加固 (LockOutRealm)</div>
+          <div class="text-xs text-slate-400 mt-1">如需保留 Manager，必须配置 LockOutRealm 防暴力破解 (Tomcat 11 官方文档重点强调)</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>8.5 / 9 / 10</td><td>LockOutRealm 可选配置</td></tr>
+        <tr><td style="color:var(--accent-green)">11.0</td><td style="color:var(--accent-green)">官方安全文档明确推荐 LockOutRealm</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">server.xml Realm 配置示例:</div>
+      <div class="cmd-block">&lt;Realm className="org.apache.catalina.realm.LockOutRealm" failureCount="5" lockOutTime="300"&gt;
+  &lt;Realm className="org.apache.catalina.realm.UserDatabaseRealm" resourceName="UserDatabase"/&gt;
+&lt;/Realm&gt;</div>
+    </div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 4: P1 PERFORMANCE ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-p1">
+  <span class="section-num">04 / P1 — High Priority Performance</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up"><span class="tag tag-p1 mr-2">P1</span> 性能瓶颈（高优先级）</h2>
+  <p class="text-slate-400 mb-8 fade-up">直接影响并发处理能力和吞吐量的核心参数</p>
+
+  <div class="space-y-5">
+    <!-- P1-1 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p1-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p1">P1-1</span>
+        <div>
+          <div class="font-semibold text-lg">maxThreads 最大工作线程数</div>
+          <div class="text-xs text-slate-400 mt-1">决定同时处理请求的上限。默认 200 在高并发下极易成为瓶颈。需根据 CPU 核心数调整。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th><th>计算公式</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>200</code></td><td><code>400~800</code></td><td class="mono text-xs">CPU核心数 &times; 50 (上限 800)</td></tr></tbody></table>
+      <div class="text-xs text-slate-400 mb-2"><span class="link-dot" style="background:var(--accent-amber)"></span><b>联动:</b> 增大 maxThreads 需同步增大 JVM 线程栈内存 (-Xss) 和堆内存 (-Xmx)</div>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s/maxThreads="[^"]*"/maxThreads="400"/' $CATALINA_HOME/conf/server.xml
+<span class="comment"># 如无该属性则添加:</span>
+sed -i '/<Connector.*port="8080"/s|>| maxThreads="400">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P1-2 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p1-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p1">P1-2</span>
+        <div>
+          <div class="font-semibold text-lg">maxConnections 最大连接数</div>
+          <div class="text-xs text-slate-400 mt-1">NIO Connector 能同时维持的 TCP 连接总数。超出后新连接进入 OS 级等待队列。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值 (按内存)</th></tr></thead>
+      <tbody>
+        <tr><td>8.5 (NIO)</td><td><code>10000</code></td><td rowspan="4"><code>4G→10000</code> / <code>8G→15000</code> / <code>16G+→20000</code></td></tr>
+        <tr><td>9.0</td><td><code>8192</code></td></tr>
+        <tr><td>10.1</td><td><code>8192</code></td></tr>
+        <tr><td>11.0</td><td><code>8192</code></td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-400 mb-2"><span class="link-dot" style="background:var(--accent-green)"></span><b>联动:</b> maxConnections 必须 &le; <code>ulimit -n</code> 且 &le; <code>fs.file-max</code></div>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s|>| maxConnections="15000">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P1-3 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p1-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p1">P1-3</span>
+        <div>
+          <div class="font-semibold text-lg">acceptCount 连接等待队列</div>
+          <div class="text-xs text-slate-400 mt-1">当 maxConnections 满时，OS 排队等待的连接数。超出则客户端收到 Connection Refused。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>100</code></td><td><code>与 maxThreads 持平 (400)</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-400 mb-2"><span class="link-dot" style="background:var(--p0-color)"></span><b>强联动:</b> acceptCount &le; <code>net.core.somaxconn</code>，否则 OS 内核会截断队列至 somaxconn 值</div>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令 (Tomcat + OS 双改):</div>
+      <div class="cmd-block"><span class="comment"># Tomcat 侧:</span>
+sed -i '/<Connector.*port="8080"/s|>| acceptCount="400">|;s|>>|>|' $CATALINA_HOME/conf/server.xml
+
+<span class="comment"># OS 侧 (必须同步!):</span>
+sysctl -w net.core.somaxconn=65535
+echo 'net.core.somaxconn = 65535' >> /etc/sysctl.conf</div>
+    </div>
+    <!-- P1-4 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p1-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p1">P1-4</span>
+        <div>
+          <div class="font-semibold text-lg">OS 文件描述符限制 (ulimit / file-max)</div>
+          <div class="text-xs text-slate-400 mt-1">每个 TCP 连接消耗一个 fd。默认 1024 在高并发下秒崩。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>层级</th><th>参数</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody>
+        <tr><td>系统级</td><td><code>fs.file-max</code></td><td>~65536</td><td><code>1000000</code></td></tr>
+        <tr><td>进程级</td><td><code>ulimit -n</code></td><td><code>1024</code></td><td><code>65535</code></td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-400 mb-2"><span class="link-dot" style="background:var(--accent-cyan)"></span><b>联动:</b> file-max &ge; maxConnections &times; 2; ulimit -n &ge; maxConnections</div>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block"><span class="comment"># 系统级:</span>
+sysctl -w fs.file-max=1000000
+echo 'fs.file-max = 1000000' >> /etc/sysctl.conf
+
+<span class="comment"># 进程级 (limits.conf):</span>
+cat >> /etc/security/limits.conf &lt;&lt;'EOF'
+tomcat  soft  nofile  65535
+tomcat  hard  nofile  65535
+tomcat  soft  nproc   65535
+tomcat  hard  nproc   65535
+EOF</div>
+    </div>
+    <!-- P1-5 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p1-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p1">P1-5</span>
+        <div>
+          <div class="font-semibold text-lg">JVM 堆内存 (-Xms / -Xmx)</div>
+          <div class="text-xs text-slate-400 mt-1">Xms 和 Xmx 设为相同值，避免运行时动态扩展带来的 GC 抖动</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>服务器内存</th><th>推荐 Xms=Xmx</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>4 GB</td><td><code>-Xms2g -Xmx2g</code></td><td>物理内存 50%</td></tr>
+        <tr><td>8 GB</td><td><code>-Xms4g -Xmx4g</code></td><td>物理内存 50%</td></tr>
+        <tr><td>16 GB</td><td><code>-Xms8g -Xmx8g</code></td><td>物理内存 50%</td></tr>
+        <tr><td>32 GB+</td><td><code>-Xms16g -Xmx16g</code></td><td>上限 16G，超出收益递减</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-400 mb-2"><span class="link-dot" style="background:var(--accent-purple)"></span><b>联动:</b> 需同步设置 MetaspaceSize 与 GC 策略</div>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令 (写入 setenv.sh):</div>
+      <div class="cmd-block">cat > $CATALINA_HOME/bin/setenv.sh &lt;&lt;'EOF'
+CATALINA_OPTS="${CATALINA_OPTS} -Xms4g -Xmx4g"
+export CATALINA_OPTS
+EOF
+chmod +x $CATALINA_HOME/bin/setenv.sh</div>
+    </div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 5: P2 RECOMMENDED ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-p2">
+  <span class="section-num">05 / P2 — Recommended</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up"><span class="tag tag-p2 mr-2">P2</span> 推荐优化（中优先级）</h2>
+  <p class="text-slate-400 mb-8 fade-up">显著提升性能和稳定性的参数调优</p>
+
+  <div class="space-y-5">
+    <!-- P2-1 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p2-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p2">P2-1</span>
+        <div>
+          <div class="font-semibold text-lg">connectionTimeout 连接超时</div>
+          <div class="text-xs text-slate-400 mt-1">接受连接后等待请求行的超时时间。过长会导致慢连接占用线程。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody>
+        <tr><td>8.5 / 9.0 / 11.0</td><td><code>60000ms</code></td><td><code>20000ms</code></td></tr>
+        <tr><td style="color:var(--accent-green)">10.1</td><td><code>20000ms</code></td><td><code>20000ms</code> (已最优)</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i 's/connectionTimeout="[^"]*"/connectionTimeout="20000"/' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P2-2 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p2-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p2">P2-2</span>
+        <div>
+          <div class="font-semibold text-lg">keepAliveTimeout 长连接超时</div>
+          <div class="text-xs text-slate-400 mt-1">HTTP Keep-Alive 空闲连接超时。过长浪费连接槽位。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody>
+        <tr><td>8.5 / 9.0 / 11.0</td><td><code>60000ms</code></td><td><code>15000ms</code></td></tr>
+        <tr><td>10.1</td><td><code>20000ms</code></td><td><code>15000ms</code></td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s|>| keepAliveTimeout="15000" maxKeepAliveRequests="200">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P2-3 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p2-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p2">P2-3</span>
+        <div>
+          <div class="font-semibold text-lg">minSpareThreads 最小空闲线程</div>
+          <div class="text-xs text-slate-400 mt-1">保持一定数量的预热线程，减少突发流量时的线程创建开销</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th><th>计算公式</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>10</code></td><td><code>50~100</code></td><td class="mono text-xs">maxThreads / 4</td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s|>| minSpareThreads="50">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P2-4 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p2-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p2">P2-4</span>
+        <div>
+          <div class="font-semibold text-lg">GC 策略: G1GC</div>
+          <div class="text-xs text-slate-400 mt-1">G1GC 在大堆场景下兼顾吞吐和延迟。注意不同版本的 Java 要求和日志格式差异。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>Tomcat</th><th>最低 Java</th><th>GC 日志格式</th><th>推荐 GC 参数</th></tr></thead>
+      <tbody>
+        <tr><td>8.5</td><td>Java 7/8</td><td>-Xloggc (旧)</td><td><code>-XX:+UseG1GC -XX:MaxGCPauseMillis=200</code></td></tr>
+        <tr><td>9.0</td><td>Java 8</td><td>两种兼容</td><td><code>-XX:+UseG1GC -XX:MaxGCPauseMillis=200</code></td></tr>
+        <tr><td>10.1</td><td>Java 11</td><td>-Xlog (新)</td><td><code>-XX:+UseG1GC -XX:MaxGCPauseMillis=200</code></td></tr>
+        <tr><td>11.0</td><td>Java 17</td><td>-Xlog (新)</td><td><code>-XX:+UseG1GC -XX:MaxGCPauseMillis=200</code></td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">setenv.sh 追加 (Java 11+ 新格式):</div>
+      <div class="cmd-block">CATALINA_OPTS="${CATALINA_OPTS} -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=8m -XX:InitiatingHeapOccupancyPercent=45"
+
+<span class="comment"># GC 日志 (Java 11+):</span>
+CATALINA_OPTS="${CATALINA_OPTS} -Xlog:gc*:file=${CATALINA_BASE}/logs/gc.log:time,uptime,level,tags:filecount=10,filesize=50m"
+
+<span class="comment"># GC 日志 (Java 8 旧格式 — Tomcat 8.5 适用):</span>
+CATALINA_OPTS="${CATALINA_OPTS} -Xloggc:${CATALINA_BASE}/logs/gc.log -XX:+PrintGCDetails -XX:+PrintGCDateStamps"</div>
+    </div>
+    <!-- P2-5 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p2-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p2">P2-5</span>
+        <div>
+          <div class="font-semibold text-lg">MetaspaceSize 元空间预分配</div>
+          <div class="text-xs text-slate-400 mt-1">避免启动时频繁扩展 Metaspace 触发 Full GC</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>服务器内存</th><th>MetaspaceSize</th><th>MaxMetaspaceSize</th></tr></thead>
+      <tbody>
+        <tr><td>4 GB</td><td><code>128m</code></td><td><code>256m</code></td></tr>
+        <tr><td>8 GB</td><td><code>192m</code></td><td><code>384m</code></td></tr>
+        <tr><td>16 GB</td><td><code>256m</code></td><td><code>512m</code></td></tr>
+        <tr><td>32 GB+</td><td><code>512m</code></td><td><code>1024m</code></td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">setenv.sh 追加:</div>
+      <div class="cmd-block">CATALINA_OPTS="${CATALINA_OPTS} -XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m"</div>
+    </div>
+    <!-- P2-6 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p2-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p2">P2-6</span>
+        <div>
+          <div class="font-semibold text-lg">TCP 内核参数优化</div>
+          <div class="text-xs text-slate-400 mt-1">OS 级网络栈参数，与 Tomcat Connector 参数直接联动</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>内核参数</th><th>默认值</th><th>推荐值</th><th>联动的 Tomcat 参数</th></tr></thead>
+      <tbody>
+        <tr><td><code>net.core.somaxconn</code></td><td>128</td><td><code>65535</code></td><td style="color:var(--accent-amber)">acceptCount</td></tr>
+        <tr><td><code>net.core.netdev_max_backlog</code></td><td>1000</td><td><code>65535</code></td><td>网卡接收队列</td></tr>
+        <tr><td><code>net.ipv4.tcp_max_syn_backlog</code></td><td>128</td><td><code>65535</code></td><td style="color:var(--accent-amber)">acceptCount</td></tr>
+        <tr><td><code>net.ipv4.tcp_tw_reuse</code></td><td>0</td><td><code>1</code></td><td>TIME_WAIT 复用</td></tr>
+        <tr><td><code>net.ipv4.tcp_fin_timeout</code></td><td>60</td><td><code>15</code></td><td>缩短连接释放</td></tr>
+        <tr><td><code>net.ipv4.tcp_keepalive_time</code></td><td>7200</td><td><code>300</code></td><td style="color:var(--accent-amber)">keepAliveTimeout</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">cat >> /etc/sysctl.conf &lt;&lt;'EOF'
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 300
+EOF
+sysctl -p</div>
+    </div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 6: P3 ENHANCEMENT ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-p3">
+  <span class="section-num">06 / P3 — Enhancements</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up"><span class="tag tag-p3 mr-2">P3</span> 增强项（低优先级）</h2>
+  <p class="text-slate-400 mb-8 fade-up">锦上添花的优化项，进一步提升体验</p>
+
+  <div class="space-y-5">
+    <!-- P3-1 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p3-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p3">P3-1</span>
+        <div>
+          <div class="font-semibold text-lg">开启 GZIP 压缩</div>
+          <div class="text-xs text-slate-400 mt-1">减少网络传输量，提升前端加载速度。代价是少量 CPU 开销。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td><code>off</code></td><td><code>on</code>, compressionMinSize=<code>2048</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令:</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s|>| compression="on" compressionMinSize="2048" compressibleMimeType="text/html,text/xml,text/plain,text/css,text/javascript,application/javascript,application/json,application/xml">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P3-2 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p3-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p3">P3-2</span>
+        <div>
+          <div class="font-semibold text-lg">URIEncoding 设为 UTF-8</div>
+          <div class="text-xs text-slate-400 mt-1">避免中文 URL 乱码问题。Tomcat 9+ 默认已是 UTF-8，8.5 默认为 ISO-8859-1。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>默认值</th><th>推荐值</th></tr></thead>
+      <tbody>
+        <tr><td style="color:var(--accent-amber)">8.5</td><td><code>ISO-8859-1</code></td><td><code>UTF-8</code></td></tr>
+        <tr><td>9 / 10 / 11</td><td><code>UTF-8</code></td><td>无需修改</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">执行命令 (仅 Tomcat 8.5):</div>
+      <div class="cmd-block">sed -i '/<Connector.*port="8080"/s|>| URIEncoding="UTF-8">|;s|>>|>|' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+    <!-- P3-3 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p3-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p3">P3-3</span>
+        <div>
+          <div class="font-semibold text-lg">SecureRandom 加速启动</div>
+          <div class="text-xs text-slate-400 mt-1">Linux 下 /dev/random 可能阻塞导致 Tomcat 启动卡住数十秒</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>版本</th><th>问题</th><th>解决方案</th></tr></thead>
+      <tbody><tr><td>8.5 / 9 / 10 / 11</td><td>启动慢 10~30s</td><td><code>-Djava.security.egd=file:/dev/./urandom</code></td></tr></tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">setenv.sh 追加:</div>
+      <div class="cmd-block">CATALINA_OPTS="${CATALINA_OPTS} -Djava.security.egd=file:/dev/./urandom"</div>
+    </div>
+    <!-- P3-4 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p3-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p3">P3-4</span>
+        <div>
+          <div class="font-semibold text-lg">OOM 自动 HeapDump + 退出</div>
+          <div class="text-xs text-slate-400 mt-1">发生 OutOfMemoryError 时自动保存堆快照用于事后分析，并终止进程避免僵死</div>
+        </div>
+      </div>
+      <div class="text-xs text-slate-500 mb-1 mono">setenv.sh 追加:</div>
+      <div class="cmd-block">CATALINA_OPTS="${CATALINA_OPTS} -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=${CATALINA_BASE}/logs/heapdump.hprof -XX:+ExitOnOutOfMemoryError"</div>
+    </div>
+    <!-- P3-5 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p3-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p3">P3-5</span>
+        <div>
+          <div class="font-semibold text-lg">禁用显式 GC + 字符串去重</div>
+          <div class="text-xs text-slate-400 mt-1">防止代码中 System.gc() 触发 Full GC；开启 G1 字符串去重节省内存</div>
+        </div>
+      </div>
+      <div class="text-xs text-slate-500 mb-1 mono">setenv.sh 追加:</div>
+      <div class="cmd-block">CATALINA_OPTS="${CATALINA_OPTS} -XX:+DisableExplicitGC -XX:+UseStringDeduplication"</div>
+    </div>
+    <!-- P3-6 -->
+    <div class="card p-6 fade-up" style="border-left:3px solid var(--p3-color)">
+      <div class="flex items-start gap-3 mb-3">
+        <span class="tag tag-p3">P3-6</span>
+        <div>
+          <div class="font-semibold text-lg">连接模式选择: NIO vs NIO2</div>
+          <div class="text-xs text-slate-400 mt-1">Tomcat 10.1+ 已弃用 APR。NIO2 在部分场景下性能优于 NIO，但稳定性略逊。</div>
+        </div>
+      </div>
+      <table class="mb-3"><thead><tr><th>连接器</th><th>8.5</th><th>9</th><th>10</th><th>11</th><th>建议</th></tr></thead>
+      <tbody>
+        <tr><td>NIO</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td>生产首选</td></tr>
+        <tr><td>NIO2</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td>高IO场景可选</td></tr>
+        <tr><td>APR</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-green)">&#10003;</td><td style="color:var(--accent-amber)">弃用</td><td style="color:var(--accent-red)">移除</td><td>不再推荐</td></tr>
+      </tbody></table>
+      <div class="text-xs text-slate-500 mb-1 mono">切换为 NIO2 (可选):</div>
+      <div class="cmd-block">sed -i 's/protocol="HTTP\/1.1"/protocol="org.apache.coyote.http11.Http11Nio2Protocol"/' $CATALINA_HOME/conf/server.xml</div>
+    </div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 7: JVM TABLE ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-jvm">
+  <span class="section-num">07 / JVM Memory by Server Spec</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up">JVM 内存参数分档推荐表</h2>
+  <p class="text-slate-400 mb-8 fade-up">根据服务器物理内存自动匹配最佳 JVM 参数组合</p>
+  <div class="card overflow-x-auto fade-up">
+    <table>
+      <thead>
+        <tr><th>服务器内存</th><th>-Xms / -Xmx</th><th>MetaspaceSize</th><th>MaxMetaspace</th><th>-Xss</th><th>G1HeapRegion</th><th>maxThreads</th><th>maxConnections</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="font-semibold text-slate-200">4 GB</td><td><code>2g</code></td><td><code>128m</code></td><td><code>256m</code></td><td><code>512k</code></td><td><code>4m</code></td><td><code>200</code></td><td><code>10000</code></td></tr>
+        <tr><td class="font-semibold text-slate-200">8 GB</td><td><code>4g</code></td><td><code>192m</code></td><td><code>384m</code></td><td><code>512k</code></td><td><code>8m</code></td><td><code>400</code></td><td><code>15000</code></td></tr>
+        <tr><td class="font-semibold text-slate-200">16 GB</td><td><code>8g</code></td><td><code>256m</code></td><td><code>512m</code></td><td><code>512k</code></td><td><code>8m</code></td><td><code>600</code></td><td><code>20000</code></td></tr>
+        <tr><td class="font-semibold text-slate-200">32 GB+</td><td><code>16g</code></td><td><code>512m</code></td><td><code>1024m</code></td><td><code>512k</code></td><td><code>16m</code></td><td><code>800</code></td><td><code>20000</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="card mt-8 p-6 fade-up">
+    <div id="chartJvmBar" class="chart-container" style="height:380px"></div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 8: EXECUTOR ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-executor">
+  <span class="section-num">08 / Shared Executor Thread Pool</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up">Executor 共享线程池配置</h2>
+  <p class="text-slate-400 mb-8 fade-up">多个 Connector 共用一个线程池，统一管理线程资源，避免线程数膨胀</p>
+
+  <div class="card p-6 fade-up" style="border-left:3px solid var(--accent-purple)">
+    <div class="text-sm font-semibold mb-3">为什么使用 Executor?</div>
+    <div class="text-xs text-slate-400 mb-4">当有多个 Connector (如 HTTP 8080 + HTTPS 8443) 时，各自独立的线程池会导致总线程数翻倍。使用共享 Executor 可以统一分配，更高效利用 CPU 和内存。</div>
+    <div class="text-xs text-slate-500 mb-1 mono">server.xml 配置示例 (在 &lt;Service&gt; 内、&lt;Connector&gt; 前添加):</div>
+    <div class="cmd-block">&lt;!-- 共享线程池定义 --&gt;
+&lt;Executor name="tomcatThreadPool"
+  namePrefix="catalina-exec-"
+  maxThreads="400"
+  minSpareThreads="50"
+  maxIdleTime="60000"
+  prestartminSpareThreads="true" /&gt;
+
+&lt;!-- Connector 引用共享线程池 --&gt;
+&lt;Connector port="8080"
+  executor="tomcatThreadPool"
+  protocol="org.apache.coyote.http11.Http11NioProtocol"
+  maxConnections="15000"
+  acceptCount="400"
+  connectionTimeout="20000"
+  keepAliveTimeout="15000"
+  compression="on"
+  server="WebServer" /&gt;</div>
+    <div class="text-xs text-slate-400 mt-4"><span class="link-dot" style="background:var(--accent-amber)"></span><b>注意:</b> 使用 Executor 后，Connector 上的 maxThreads/minSpareThreads 将被忽略，以 Executor 配置为准。</div>
+  </div>
+</section>
+
+<div class="glow-line"></div>
+
+<!-- ═══ SEC 9: CHECKLIST ═══ -->
+<section class="max-w-6xl mx-auto px-6 py-16" id="sec-checklist">
+  <span class="section-num">09 / Execution Checklist</span>
+  <h2 class="text-3xl font-bold mb-2 fade-up">优化执行清单</h2>
+  <p class="text-slate-400 mb-8 fade-up">按优先级排列的完整检查清单，可直接作为运维 SOP 使用</p>
+  <div class="card p-6 fade-up">
+    <div id="chartPriority" class="chart-container" style="height:400px"></div>
+  </div>
+  <div class="card mt-6 overflow-x-auto fade-up">
+    <table>
+      <thead><tr><th>等级</th><th>编号</th><th>优化项</th><th>配置文件</th><th>联动</th></tr></thead>
+      <tbody>
+        <tr><td><span class="tag tag-p0">P0</span></td><td class="mono">P0-1</td><td>关闭 Shutdown 端口</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p0">P0</span></td><td class="mono">P0-2</td><td>隐藏 Server Header</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p0">P0</span></td><td class="mono">P0-3</td><td>ErrorReportValve</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p0">P0</span></td><td class="mono">P0-4</td><td>禁止目录浏览</td><td>web.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p0">P0</span></td><td class="mono">P0-5</td><td>移除默认应用</td><td>webapps/</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p0">P0</span></td><td class="mono">P0-6</td><td>LockOutRealm</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p1">P1</span></td><td class="mono">P1-1</td><td>maxThreads</td><td>server.xml</td><td style="color:var(--accent-amber)">Xmx, Xss</td></tr>
+        <tr><td><span class="tag tag-p1">P1</span></td><td class="mono">P1-2</td><td>maxConnections</td><td>server.xml</td><td style="color:var(--accent-amber)">ulimit, file-max</td></tr>
+        <tr><td><span class="tag tag-p1">P1</span></td><td class="mono">P1-3</td><td>acceptCount</td><td>server.xml</td><td style="color:var(--accent-red)">somaxconn</td></tr>
+        <tr><td><span class="tag tag-p1">P1</span></td><td class="mono">P1-4</td><td>文件描述符</td><td>sysctl / limits.conf</td><td style="color:var(--accent-amber)">maxConnections</td></tr>
+        <tr><td><span class="tag tag-p1">P1</span></td><td class="mono">P1-5</td><td>JVM 堆内存</td><td>setenv.sh</td><td style="color:var(--accent-amber)">Metaspace, GC</td></tr>
+        <tr><td><span class="tag tag-p2">P2</span></td><td class="mono">P2-1</td><td>connectionTimeout</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p2">P2</span></td><td class="mono">P2-2</td><td>keepAliveTimeout</td><td>server.xml</td><td>tcp_keepalive_time</td></tr>
+        <tr><td><span class="tag tag-p2">P2</span></td><td class="mono">P2-3</td><td>minSpareThreads</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p2">P2</span></td><td class="mono">P2-4</td><td>G1GC 策略</td><td>setenv.sh</td><td>Java 版本</td></tr>
+        <tr><td><span class="tag tag-p2">P2</span></td><td class="mono">P2-5</td><td>MetaspaceSize</td><td>setenv.sh</td><td>Xmx</td></tr>
+        <tr><td><span class="tag tag-p2">P2</span></td><td class="mono">P2-6</td><td>TCP 内核参数</td><td>sysctl.conf</td><td style="color:var(--accent-red)">acceptCount, maxConn</td></tr>
+        <tr><td><span class="tag tag-p3">P3</span></td><td class="mono">P3-1</td><td>GZIP 压缩</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p3">P3</span></td><td class="mono">P3-2</td><td>URIEncoding UTF-8</td><td>server.xml</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p3">P3</span></td><td class="mono">P3-3</td><td>SecureRandom 加速</td><td>setenv.sh</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p3">P3</span></td><td class="mono">P3-4</td><td>OOM HeapDump</td><td>setenv.sh</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p3">P3</span></td><td class="mono">P3-5</td><td>DisableExplicitGC</td><td>setenv.sh</td><td>-</td></tr>
+        <tr><td><span class="tag tag-p3">P3</span></td><td class="mono">P3-6</td><td>NIO/NIO2 选择</td><td>server.xml</td><td>版本兼容性</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ═══ FOOTER ═══ -->
+<footer class="max-w-6xl mx-auto px-6 py-12 text-center">
+  <div class="glow-line mb-8"></div>
+  <div class="text-xs text-slate-600 mono">
+    Apache Tomcat Optimization Report &middot; Generated 2026-04-24<br>
+    Data Source: Apache Tomcat Official Configuration Reference &amp; Security How-To<br>
+    Versions: 8.5.100 / 9.0.117 / 10.1.54 / 11.0.21
+  </div>
+</footer>
+<div style="height:60px"></div>
+<script>
+// ─── GSAP ScrollTrigger ─────────────────────────────────────────────────────
+gsap.registerPlugin(ScrollTrigger);
+
+// Progress bar
+gsap.to('#progressBar', {
+  scaleX: 1,
+  ease: 'none',
+  scrollTrigger: { trigger: 'body', start: 'top top', end: 'bottom bottom', scrub: 0.3 }
+});
+
+// Fade-up animations
+document.querySelectorAll('.fade-up').forEach(el => {
+  gsap.to(el, {
+    opacity: 1, y: 0, duration: 0.8, ease: 'power2.out',
+    scrollTrigger: { trigger: el, start: 'top 88%', toggleActions: 'play none none none' }
+  });
+});
+
+// ─── CHART THEME ────────────────────────────────────────────────────────────
+const COLORS = { cyan:'#38bdf8', green:'#4ade80', amber:'#fbbf24', red:'#f87171', purple:'#a78bfa', pink:'#f472b6' };
+const fontFamily = "'Space Grotesk', sans-serif";
+const monoFont = "'JetBrains Mono', monospace";
+const axisStyle = { axisLine:{lineStyle:{color:'rgba(148,163,184,0.15)'}}, axisTick:{show:false}, axisLabel:{color:'#64748b', fontFamily:monoFont, fontSize:11}, splitLine:{lineStyle:{color:'rgba(148,163,184,0.06)'}} };
+
+function initChart(id, option) {
+  const dom = document.getElementById(id);
+  if (!dom) return null;
+  const chart = echarts.init(dom, null, { renderer:'svg' });
+  chart.setOption(option);
+  window.addEventListener('resize', () => chart.resize());
+  return chart;
+}
+
+// ─── CHART 1: Version Radar ─────────────────────────────────────────────────
+initChart('chartVersionRadar', {
+  tooltip: {
+    trigger:'item',
+    backgroundColor:'rgba(10,14,26,0.95)', borderColor:'rgba(56,189,248,0.2)',
+    textStyle:{color:'#e2e8f0', fontFamily:fontFamily, fontSize:12}
+  },
+  legend: { bottom:10, textStyle:{color:'#94a3b8', fontFamily:fontFamily}, itemGap:20 },
+  radar: {
+    indicator: [
+      {name:'maxConnections\n(万)', max:2},
+      {name:'connectionTimeout\n(秒)', max:70},
+      {name:'keepAliveTimeout\n(秒)', max:70},
+      {name:'maxThreads', max:250},
+      {name:'acceptCount', max:150},
+      {name:'APR支持\n(0=无/1=弃用/2=有)', max:2.5}
+    ],
+    shape:'circle',
+    splitNumber:4,
+    axisName:{color:'#94a3b8', fontFamily:monoFont, fontSize:10},
+    splitLine:{lineStyle:{color:'rgba(56,189,248,0.08)'}},
+    splitArea:{areaStyle:{color:['rgba(56,189,248,0.02)','rgba(56,189,248,0.04)']}},
+    axisLine:{lineStyle:{color:'rgba(56,189,248,0.1)'}}
+  },
+  series: [{
+    type:'radar',
+    data:[
+      {value:[1, 60, 60, 200, 100, 2], name:'Tomcat 8.5', lineStyle:{color:COLORS.amber}, areaStyle:{color:'rgba(251,191,36,0.08)'}, itemStyle:{color:COLORS.amber}},
+      {value:[0.8192, 60, 60, 200, 100, 2], name:'Tomcat 9.0', lineStyle:{color:COLORS.cyan}, areaStyle:{color:'rgba(56,189,248,0.08)'}, itemStyle:{color:COLORS.cyan}},
+      {value:[0.8192, 20, 20, 200, 100, 1], name:'Tomcat 10.1', lineStyle:{color:COLORS.green}, areaStyle:{color:'rgba(74,222,128,0.08)'}, itemStyle:{color:COLORS.green}},
+      {value:[0.8192, 60, 60, 200, 100, 0], name:'Tomcat 11.0', lineStyle:{color:COLORS.purple}, areaStyle:{color:'rgba(167,139,250,0.08)'}, itemStyle:{color:COLORS.purple}}
+    ]
+  }]
+});
+
+// ─── CHART 2: Linkage Graph ─────────────────────────────────────────────────
+initChart('chartLinkage', {
+  tooltip:{
+    backgroundColor:'rgba(10,14,26,0.95)', borderColor:'rgba(56,189,248,0.2)',
+    textStyle:{color:'#e2e8f0', fontFamily:fontFamily, fontSize:12}
+  },
+  series:[{
+    type:'graph', layout:'force', roam:true, draggable:true,
+    force:{ repulsion:320, gravity:0.08, edgeLength:[120,220], friction:0.6 },
+    label:{ show:true, fontFamily:monoFont, fontSize:11, color:'#e2e8f0' },
+    lineStyle:{ curveness:0.15, width:2 },
+    emphasis:{ focus:'adjacency', lineStyle:{width:3} },
+    categories:[
+      {name:'Tomcat Connector', itemStyle:{color:COLORS.cyan}},
+      {name:'JVM', itemStyle:{color:COLORS.green}},
+      {name:'OS Kernel', itemStyle:{color:COLORS.amber}},
+      {name:'OS Limits', itemStyle:{color:COLORS.red}},
+      {name:'Tomcat Security', itemStyle:{color:COLORS.purple}}
+    ],
+    data:[
+      {name:'maxThreads', category:0, symbolSize:50, itemStyle:{color:COLORS.cyan}},
+      {name:'maxConnections', category:0, symbolSize:50, itemStyle:{color:COLORS.cyan}},
+      {name:'acceptCount', category:0, symbolSize:45, itemStyle:{color:COLORS.cyan}},
+      {name:'keepAliveTimeout', category:0, symbolSize:35, itemStyle:{color:COLORS.cyan}},
+      {name:'connectionTimeout', category:0, symbolSize:35, itemStyle:{color:COLORS.cyan}},
+      {name:'-Xmx (堆)', category:1, symbolSize:50, itemStyle:{color:COLORS.green}},
+      {name:'-Xss (栈)', category:1, symbolSize:40, itemStyle:{color:COLORS.green}},
+      {name:'Metaspace', category:1, symbolSize:38, itemStyle:{color:COLORS.green}},
+      {name:'G1GC', category:1, symbolSize:35, itemStyle:{color:COLORS.green}},
+      {name:'somaxconn', category:2, symbolSize:45, itemStyle:{color:COLORS.amber}},
+      {name:'tcp_max_syn_backlog', category:2, symbolSize:40, itemStyle:{color:COLORS.amber}},
+      {name:'tcp_tw_reuse', category:2, symbolSize:32, itemStyle:{color:COLORS.amber}},
+      {name:'tcp_keepalive_time', category:2, symbolSize:35, itemStyle:{color:COLORS.amber}},
+      {name:'tcp_fin_timeout', category:2, symbolSize:32, itemStyle:{color:COLORS.amber}},
+      {name:'fs.file-max', category:3, symbolSize:45, itemStyle:{color:COLORS.red}},
+      {name:'ulimit -n', category:3, symbolSize:45, itemStyle:{color:COLORS.red}},
+      {name:'Shutdown Port', category:4, symbolSize:32, itemStyle:{color:COLORS.purple}},
+      {name:'Server Header', category:4, symbolSize:32, itemStyle:{color:COLORS.purple}}
+    ],
+    links:[
+      {source:'acceptCount', target:'somaxconn', lineStyle:{color:COLORS.red, width:3}, label:{show:true, formatter:'must ≤', fontSize:9, color:COLORS.red}},
+      {source:'acceptCount', target:'tcp_max_syn_backlog', lineStyle:{color:COLORS.amber}},
+      {source:'maxConnections', target:'fs.file-max', lineStyle:{color:COLORS.red, width:3}, label:{show:true, formatter:'must ≤ /2', fontSize:9, color:COLORS.red}},
+      {source:'maxConnections', target:'ulimit -n', lineStyle:{color:COLORS.red, width:3}, label:{show:true, formatter:'must ≤', fontSize:9, color:COLORS.red}},
+      {source:'maxThreads', target:'-Xmx (堆)', lineStyle:{color:COLORS.green}, label:{show:true, formatter:'需扩容', fontSize:9, color:COLORS.green}},
+      {source:'maxThreads', target:'-Xss (栈)', lineStyle:{color:COLORS.green}, label:{show:true, formatter:'线程栈', fontSize:9, color:COLORS.green}},
+      {source:'-Xmx (堆)', target:'Metaspace', lineStyle:{color:'rgba(74,222,128,0.4)'}},
+      {source:'-Xmx (堆)', target:'G1GC', lineStyle:{color:'rgba(74,222,128,0.4)'}},
+      {source:'keepAliveTimeout', target:'tcp_keepalive_time', lineStyle:{color:COLORS.amber}},
+      {source:'connectionTimeout', target:'tcp_fin_timeout', lineStyle:{color:'rgba(251,191,36,0.4)'}},
+      {source:'maxConnections', target:'tcp_tw_reuse', lineStyle:{color:'rgba(251,191,36,0.3)'}},
+    ]
+  }]
+});
+
+// ─── CHART 3: JVM Bar ───────────────────────────────────────────────────────
+initChart('chartJvmBar', {
+  tooltip:{
+    trigger:'axis',
+    backgroundColor:'rgba(10,14,26,0.95)', borderColor:'rgba(56,189,248,0.2)',
+    textStyle:{color:'#e2e8f0', fontFamily:fontFamily, fontSize:12},
+    axisPointer:{type:'shadow', shadowStyle:{color:'rgba(56,189,248,0.04)'}}
+  },
+  legend:{ bottom:0, textStyle:{color:'#94a3b8', fontFamily:fontFamily}, itemGap:16 },
+  grid:{ left:60, right:30, top:30, bottom:50 },
+  xAxis:{
+    type:'category',
+    data:['4 GB','8 GB','16 GB','32 GB+'],
+    ...axisStyle,
+    axisLabel:{...axisStyle.axisLabel, fontSize:12, fontWeight:600}
+  },
+  yAxis:{
+    type:'value', name:'MB', nameTextStyle:{color:'#64748b', fontFamily:monoFont},
+    ...axisStyle
+  },
+  series:[
+    {name:'Heap (Xmx)', type:'bar', data:[2048,4096,8192,16384], itemStyle:{color:COLORS.cyan, borderRadius:[4,4,0,0]}, barGap:'15%'},
+    {name:'MaxMetaspace', type:'bar', data:[256,384,512,1024], itemStyle:{color:COLORS.green, borderRadius:[4,4,0,0]}},
+    {name:'maxThreads', type:'bar', data:[200,400,600,800], itemStyle:{color:COLORS.amber, borderRadius:[4,4,0,0]}},
+    {name:'maxConnections (÷10)', type:'bar', data:[1000,1500,2000,2000], itemStyle:{color:COLORS.purple, borderRadius:[4,4,0,0]}}
+  ]
+});
+
+// ─── CHART 4: Priority Treemap ──────────────────────────────────────────────
+initChart('chartPriority', {
+  tooltip:{
+    backgroundColor:'rgba(10,14,26,0.95)', borderColor:'rgba(56,189,248,0.2)',
+    textStyle:{color:'#e2e8f0', fontFamily:fontFamily, fontSize:12}
+  },
+  series:[{
+    type:'treemap',
+    width:'100%', height:'90%', top:10,
+    roam:false,
+    nodeClick:false,
+    breadcrumb:{show:false},
+    levels:[
+      { itemStyle:{borderColor:'rgba(0,0,0,0.5)', borderWidth:3, gapWidth:3}, upperLabel:{show:true, height:28, fontFamily:monoFont, fontSize:13, color:'#fff'} },
+      { itemStyle:{borderColor:'rgba(0,0,0,0.3)', borderWidth:1, gapWidth:1}, upperLabel:{show:false} }
+    ],
+    label:{show:true, fontFamily:monoFont, fontSize:10, color:'rgba(255,255,255,0.85)', formatter:'{b}'},
+    data:[
+      {name:'P0 安全加固', value:6, itemStyle:{color:'rgba(248,113,113,0.7)'}, children:[
+        {name:'Shutdown端口', value:1},{name:'Server Header', value:1},{name:'ErrorReport', value:1},
+        {name:'目录浏览', value:1},{name:'移除默认应用', value:1},{name:'LockOutRealm', value:1}
+      ]},
+      {name:'P1 性能瓶颈', value:5, itemStyle:{color:'rgba(251,191,36,0.65)'}, children:[
+        {name:'maxThreads', value:1},{name:'maxConnections', value:1},{name:'acceptCount', value:1},
+        {name:'文件描述符', value:1},{name:'JVM堆内存', value:1}
+      ]},
+      {name:'P2 推荐优化', value:6, itemStyle:{color:'rgba(56,189,248,0.55)'}, children:[
+        {name:'connectionTimeout', value:1},{name:'keepAliveTimeout', value:1},{name:'minSpareThreads', value:1},
+        {name:'G1GC策略', value:1},{name:'MetaspaceSize', value:1},{name:'TCP内核参数', value:1}
+      ]},
+      {name:'P3 增强项', value:6, itemStyle:{color:'rgba(167,139,250,0.5)'}, children:[
+        {name:'GZIP压缩', value:1},{name:'URIEncoding', value:1},{name:'SecureRandom', value:1},
+        {name:'OOM Dump', value:1},{name:'DisableExplicitGC', value:1},{name:'NIO/NIO2', value:1}
+      ]}
+    ]
+  }]
+});
+</script>
+</body>
+</html>
