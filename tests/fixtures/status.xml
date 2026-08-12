@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<status>
+  <jvm>
+    <memory free="500000000" total="1000000000" max="2000000000" />
+  </jvm>
+  <connector name="http-nio-8080">
+    <threadInfo maxThreads="200" currentThreadCount="180" currentThreadsBusy="175" />
+    <requestInfo maxTime="800" processingTime="120000" requestCount="1200" errorCount="12" bytesReceived="0" bytesSent="10000" />
+  </connector>
+  <connector name="https-jsse-nio-8443">
+    <threadInfo maxThreads="100" currentThreadCount="80" currentThreadsBusy="95" />
+    <requestInfo maxTime="900" processingTime="80000" requestCount="800" errorCount="8" bytesReceived="0" bytesSent="9000" />
+  </connector>
+</status>

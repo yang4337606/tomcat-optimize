@@ -1,0 +1,6 @@
+<Server>
+  <Service>
+    <Connector port="not-a-number" maxThreads="bad" />
+    <Connector port="8443" maxThreads="150" />
+  </Service>
+</Server>

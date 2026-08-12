@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Server port="-1">
+  <Service name="Catalina">
+    <Executor name="shared" maxThreads="240" minSpareThreads="20" />
+    <Connector
+        executor="shared"
+        port="18080"
+        protocol="org.apache.coyote.http11.Http11NioProtocol"
+        maxConnections="3000"
+        acceptCount="5000"
+        keystorePass="fixture-secret" />
+  </Service>
+</Server>
