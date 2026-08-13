@@ -785,7 +785,11 @@ collect_sample() {
     return 0
 }
 
-SAMPLE_STARTED_AT=$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')
+if [[ "${TOMCAT_COLLECT_TESTING:-0}" == 1 && -n "${TOMCAT_COLLECT_TEST_ISO_TIME:-}" ]]; then
+    SAMPLE_STARTED_AT=$TOMCAT_COLLECT_TEST_ISO_TIME
+else
+    SAMPLE_STARTED_AT=$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')
+fi
 if collect_sample 0; then
     SUCCESSFUL_SAMPLES=1
     if [[ "${TOMCAT_COLLECT_TESTING:-0}" == 1 && -n "${TOMCAT_COLLECT_SAMPLE_MARKER:-}" ]]; then
@@ -811,7 +815,11 @@ if ((SAMPLE_SECONDS > 0 && INCOMPLETE == 0)); then
         fi
     done
 fi
-SAMPLE_ENDED_AT=$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')
+if [[ "${TOMCAT_COLLECT_TESTING:-0}" == 1 && -n "${TOMCAT_COLLECT_TEST_ISO_TIME:-}" ]]; then
+    SAMPLE_ENDED_AT=$TOMCAT_COLLECT_TEST_ISO_TIME
+else
+    SAMPLE_ENDED_AT=$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')
+fi
 
 write_manifest_value() {
     local key=$1 value=$2

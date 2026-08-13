@@ -146,6 +146,7 @@ run_collector() {
     TOMCAT_COLLECT_SAMPLE_INTERVAL="${TOMCAT_COLLECT_SAMPLE_INTERVAL:-5}" \
     TOMCAT_COLLECT_SAMPLE_MARKER="${TOMCAT_COLLECT_SAMPLE_MARKER:-}" \
     TOMCAT_COLLECT_TEST_EPOCH_BASE="${TOMCAT_COLLECT_TEST_EPOCH_BASE:-}" \
+    TOMCAT_COLLECT_TEST_ISO_TIME="${TOMCAT_COLLECT_TEST_ISO_TIME:-}" \
     "$COLLECTOR" "$@"
 }
 
@@ -546,6 +547,10 @@ run_dynamic() {
     test_oversized_manager_response_is_discarded
     test_missing_optional_probes_still_publish_raw_facts
 }
+
+if [[ "${TOMCAT_COLLECT_TEST_LIBRARY:-0}" == 1 ]]; then
+    return 0
+fi
 
 case "${1:-all}" in
     static) run_static ;;
