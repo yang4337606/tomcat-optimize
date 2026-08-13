@@ -158,7 +158,7 @@ bash tests/integration/end_to_end.sh
 bash tests/integration/run.sh
 ```
 
-`tests/integration/real_tomcat_matrix.sh JDK_HOME DOWNLOAD_DIR` 可使用本地已有且已校验的 Tomcat 归档串行启动真实实例；脚本本身不会下载外部文件。
+`tests/integration/real_tomcat_matrix.sh JDK_HOME DOWNLOAD_DIR` 可使用本地已有且已校验的 Tomcat 归档串行启动真实实例，并验证采集包可由 Python 离线分析；脚本本身不会下载外部文件。
 
 ## License
 

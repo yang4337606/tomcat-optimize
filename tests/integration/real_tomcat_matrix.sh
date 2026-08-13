@@ -45,6 +45,7 @@ wait_for_http() {
 run_case() {
     local version=$1 port=$2 protocol=$3 sample_seconds=${4:-0}
     local archive="$DOWNLOAD_DIR/apache-tomcat-$version.tar.gz"
+    local facts="$TEST_ROOT/facts-$version.tar.gz"
     local report="$TEST_ROOT/report-$version.txt" pid hash_before hash_after protocol_class
     tar -xzf "$archive" -C "$TEST_ROOT"
     CURRENT_HOME="$TEST_ROOT/apache-tomcat-$version"
@@ -83,29 +84,44 @@ PY
     [[ -n "$pid" ]] || { tail -n 80 "$CURRENT_HOME/logs/catalina.out" >&2; return 1; }
     wait_for_http "$port" || { tail -n 80 "$CURRENT_HOME/logs/catalina.out" >&2; return 1; }
     hash_before=$(tree_hash "$CURRENT_HOME" "server.xml.original")
-    local diagnose_args=(
+    local collect_args=(
         --catalina-home "$CURRENT_HOME"
         --catalina-base "$CURRENT_HOME"
         --pid "$pid"
-        --output "$report"
+        --output "$facts"
     )
     if ((sample_seconds > 0)); then
-        diagnose_args+=(--sample "$sample_seconds")
+        collect_args+=(--sample "$sample_seconds")
     fi
-    "$REPO_ROOT/tomcat_diagnose.sh" "${diagnose_args[@]}" >/dev/null
+    PATH="$JDK_HOME/bin:$PATH" \
+        "$REPO_ROOT/tomcat_collect.sh" "${collect_args[@]}" >/dev/null
     hash_after=$(tree_hash "$CURRENT_HOME" "server.xml.original")
     [[ "$hash_before" == "$hash_after" ]] || {
-        printf 'diagnosis modified Tomcat %s files\n' "$version" >&2
+        printf 'collection modified Tomcat %s files\n' "$version" >&2
+        return 1
+    }
+    [[ $(stat -c '%a' "$facts") == 600 ]] || {
+        printf 'raw bundle permissions are not private for Tomcat %s\n' "$version" >&2
+        return 1
+    }
+    python3 "$REPO_ROOT/tomcat_analyze.py" \
+        --input "$facts" --format text --output "$report"
+    [[ $(stat -c '%a' "$report") == 600 ]] || {
+        printf 'report permissions are not private for Tomcat %s\n' "$version" >&2
         return 1
     }
     grep -Fq "tomcat_version: $version" "$report"
     grep -Fq "protocol=$protocol" "$report"
     grep -Fq 'READ-ONLY' "$report"
     grep -Fq 'OS-THREAD-LIMIT-001' "$report"
+    grep -Fq 'incomplete: 0' "$report"
     if ((sample_seconds > 0)); then
-        grep -Fq 'collection_mode: sampled' "$report"
+        grep -Fq 'collection_mode: dynamic' "$report"
         grep -Fq 'successful_samples: 3' "$report"
         grep -Fq 'failed_samples: 0' "$report"
+    else
+        grep -Fq 'collection_mode: static' "$report"
+        grep -Fq 'successful_samples: 1' "$report"
     fi
     JAVA_HOME=$JDK_HOME CATALINA_HOME=$CURRENT_HOME CATALINA_BASE=$CURRENT_HOME \
         "$CURRENT_HOME/bin/shutdown.sh" >/dev/null 2>&1 || true
