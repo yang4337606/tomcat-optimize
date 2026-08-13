@@ -94,7 +94,7 @@ python3 tomcat_analyze.py \
 
 可选命令缺失不会阻止基础包生成；`capabilities_missing.txt` 会记录缺口，分析器把证据不足的项目标为 `UNKNOWN`，不会把“没采到”当成零。
 
-CentOS 7 自带 Bash 4 和 cgroup v1，采集路径已由 cgroup v1 fixture 覆盖；当前没有可用的真实 CentOS 7 主机，因此不声称完成了该系统的实机验证。RHEL/Rocky 8、9 与 cgroup v2 路径也受支持。
+CentOS 7 的 Bash 4 与 cgroup v1 采集路径已通过 fixture 和 CentOS Linux 7.9 实机验证；RHEL/Rocky 8、9 与 cgroup v2 路径也已完成实机验证。
 
 解析测试矩阵覆盖 Tomcat 8.0、8.5、9.0、10.1 和 11.0，包括 NIO/NIO2、共享或自定义 Executor、占位符和不规则多行 XML。Tomcat 8.0/8.5 已停止维护；可解析不等于建议继续在生产使用。
 
