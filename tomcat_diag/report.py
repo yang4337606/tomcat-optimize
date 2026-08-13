@@ -13,6 +13,7 @@ from .redact import redact_mapping, redact_text
 
 READ_ONLY_BANNER = "READ-ONLY: no system, JVM, or Tomcat settings were changed"
 _STATUS_ORDER = {"CONFIRMED": 0, "SUSPECTED": 1, "UNKNOWN": 2, "OK": 3}
+_SENSITIVE_METADATA_KEYS = {"catalina_home", "catalina_base"}
 
 
 def _ordered(findings: Iterable[Finding]) -> List[Finding]:
@@ -24,12 +25,20 @@ def _summary(findings: Iterable[Finding]) -> dict[str, int]:
     return {name: counts[name] for name in ("CONFIRMED", "SUSPECTED", "UNKNOWN", "OK")}
 
 
+def _safe_metadata(snapshot: Snapshot) -> dict:
+    metadata = redact_mapping(snapshot.metadata)
+    for key in _SENSITIVE_METADATA_KEYS:
+        if key in metadata:
+            metadata[key] = "[REDACTED]"
+    return metadata
+
+
 def render_json(snapshot: Snapshot, findings: Iterable[Finding]) -> str:
     ordered = _ordered(findings)
     payload = {
         "title": "Tomcat Performance Diagnosis",
         "read_only": READ_ONLY_BANNER,
-        "target": redact_mapping(snapshot.metadata),
+        "target": _safe_metadata(snapshot),
         "capabilities_missing": [redact_text(item) for item in snapshot.capabilities_missing],
         "summary": _summary(ordered),
         "findings": [redact_mapping(asdict(item)) for item in ordered],
@@ -48,7 +57,7 @@ def render_text(snapshot: Snapshot, findings: Iterable[Finding]) -> str:
         "",
         "Target:",
     ]
-    safe_metadata = redact_mapping(snapshot.metadata)
+    safe_metadata = _safe_metadata(snapshot)
     for key in (
         "pid",
         "os_pretty_name",

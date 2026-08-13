@@ -147,6 +147,10 @@ run_collector() {
     TOMCAT_COLLECT_SAMPLE_MARKER="${TOMCAT_COLLECT_SAMPLE_MARKER:-}" \
     TOMCAT_COLLECT_TEST_EPOCH_BASE="${TOMCAT_COLLECT_TEST_EPOCH_BASE:-}" \
     TOMCAT_COLLECT_TEST_ISO_TIME="${TOMCAT_COLLECT_TEST_ISO_TIME:-}" \
+    TOMCAT_COLLECT_MAX_FACT_BYTES="${TOMCAT_COLLECT_MAX_FACT_BYTES:-}" \
+    TOMCAT_COLLECT_MAX_BUNDLE_ARCHIVE_BYTES="${TOMCAT_COLLECT_MAX_BUNDLE_ARCHIVE_BYTES:-}" \
+    TOMCAT_COLLECT_MAX_BUNDLE_MEMBER_COUNT="${TOMCAT_COLLECT_MAX_BUNDLE_MEMBER_COUNT:-}" \
+    TOMCAT_COLLECT_MAX_BUNDLE_EXPANDED_BYTES="${TOMCAT_COLLECT_MAX_BUNDLE_EXPANDED_BYTES:-}" \
     "$COLLECTOR" "$@"
 }
 
@@ -167,6 +171,34 @@ test_help_and_validation() {
         fail 'both output modes unexpectedly succeeded'
     fi
     assert_contains 'mutually exclusive' "$TEST_ROOT/both.err"
+
+    local unsafe_url
+    for unsafe_url in \
+        'https://alice@example.invalid/manager/status' \
+        'https://alice:@example.invalid/manager/status' \
+        'https://:secret@example.invalid/manager/status'; do
+        if "$COLLECTOR" --status-url "$unsafe_url" --catalina-home /missing \
+            > "$TEST_ROOT/userinfo.out" 2> "$TEST_ROOT/userinfo.err"; then
+            fail "userinfo status URL unexpectedly succeeded: $unsafe_url"
+        fi
+        assert_contains 'embedded credentials' "$TEST_ROOT/userinfo.err"
+    done
+}
+
+test_status_url_allows_at_outside_the_authority() {
+    local root="$TEST_ROOT/status-url-at" pid=4420 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    facts="$TEST_ROOT/status-url-at-facts"
+
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --status-url 'https://example.invalid/manager/alice@example?name=a@b' \
+        --output-dir "$facts" > "$TEST_ROOT/status-url-at.out" \
+        2> "$TEST_ROOT/status-url-at.err"
+
+    [[ -f "$facts/manifest.tsv" ]] || fail 'safe @ outside URL authority was rejected'
 }
 
 test_static_directory_is_raw_private_and_python_free() {
@@ -232,6 +264,73 @@ test_static_archive_has_one_private_root() {
     grep -Fxq 'tomcat-facts-v1/' <<< "$listing" || fail 'archive root is absent'
     grep -Fxq 'tomcat-facts-v1/manifest.tsv' <<< "$listing" || fail 'manifest is absent'
     [[ ! -e "$root/python-invoked" ]] || fail 'archive mode invoked Python'
+}
+
+test_oversized_source_fact_is_bounded_discarded_and_recorded() {
+    local root="$TEST_ROOT/oversized-source" pid=4344 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    head -c 2048 /dev/zero > "$home/lib/catalina.jar"
+    facts="$TEST_ROOT/oversized-source-facts"
+
+    TOMCAT_COLLECT_MAX_FACT_BYTES=1024 \
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/oversized-source.out" \
+        2> "$TEST_ROOT/oversized-source.err"
+
+    [[ ! -e "$facts/static/tomcat/catalina.jar" ]] || \
+        fail 'oversized source fact was retained'
+    assert_contains $'catalina-jar\toversized' "$facts/probe-status.tsv"
+    assert_contains 'catalina-jar exceeded the output size limit' \
+        "$facts/capabilities_missing.txt"
+}
+
+test_bundle_publication_limits_match_the_offline_analyzer() {
+    local root="$TEST_ROOT/bundle-limits" pid=4345 values
+    local proc_root sys_root etc_root home base fake_bin exit_code
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+
+    set +e
+    TOMCAT_COLLECT_MAX_BUNDLE_EXPANDED_BYTES=1 \
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$TEST_ROOT/expanded-limit-facts" \
+        > "$TEST_ROOT/expanded-limit.out" 2> "$TEST_ROOT/expanded-limit.err"
+    exit_code=$?
+    set -e
+    [[ "$exit_code" == 2 ]] || fail "expanded limit code=$exit_code expected=2"
+    [[ ! -e "$TEST_ROOT/expanded-limit-facts" ]] || \
+        fail 'expanded-size-incompatible bundle was published'
+    assert_contains 'expanded size limit' "$TEST_ROOT/expanded-limit.err"
+
+    set +e
+    TOMCAT_COLLECT_MAX_BUNDLE_MEMBER_COUNT=1 \
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$TEST_ROOT/member-limit-facts" \
+        > "$TEST_ROOT/member-limit.out" 2> "$TEST_ROOT/member-limit.err"
+    exit_code=$?
+    set -e
+    [[ "$exit_code" == 2 ]] || fail "member limit code=$exit_code expected=2"
+    [[ ! -e "$TEST_ROOT/member-limit-facts" ]] || \
+        fail 'member-count-incompatible bundle was published'
+    assert_contains 'member count limit' "$TEST_ROOT/member-limit.err"
+
+    set +e
+    TOMCAT_COLLECT_MAX_BUNDLE_ARCHIVE_BYTES=1 \
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output "$TEST_ROOT/archive-limit-facts.tar.gz" \
+        > "$TEST_ROOT/archive-limit.out" 2> "$TEST_ROOT/archive-limit.err"
+    exit_code=$?
+    set -e
+    [[ "$exit_code" == 2 ]] || fail "archive limit code=$exit_code expected=2"
+    [[ ! -e "$TEST_ROOT/archive-limit-facts.tar.gz" ]] || \
+        fail 'compressed-size-incompatible bundle was published'
+    assert_contains 'archive size limit' "$TEST_ROOT/archive-limit.err"
 }
 
 test_default_output_is_a_timestamped_archive() {
@@ -330,13 +429,158 @@ test_cgroup_v1_hierarchies_are_copied_without_aggregation() {
         fail 'v1 leaf pids events was transformed'
 }
 
+test_cgroup_v1_cpu_does_not_alias_a_separate_cpuacct_hierarchy() {
+    local root="$TEST_ROOT/cgroup-v1-split-cpu" pid=4960 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    rm -rf -- "$sys_root/fs/cgroup/demo"
+    mkdir -p "$sys_root/fs/cgroup/cpuacct/accounting" \
+        "$sys_root/fs/cgroup/cpu/limited"
+    printf '2:cpuacct:/accounting\n3:cpu:/limited\n' > "$proc_root/$pid/cgroup"
+    printf '%s\n' \
+        '29 23 0:26 / /sys/fs/cgroup/cpuacct rw - cgroup cgroup rw,cpuacct' \
+        '30 23 0:27 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu' \
+        > "$proc_root/$pid/mountinfo"
+    printf '150000\n' > "$sys_root/fs/cgroup/cpu/limited/cpu.cfs_quota_us"
+    printf '100000\n' > "$sys_root/fs/cgroup/cpu/limited/cpu.cfs_period_us"
+    facts="$TEST_ROOT/cgroup-v1-split-cpu-facts"
+
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/cgroup-v1-split-cpu.out" \
+        2> "$TEST_ROOT/cgroup-v1-split-cpu.err"
+
+    assert_contains $'v1\tcpu\t0\tv1/cpu/000-leaf' "$facts/static/cgroup/layout.tsv"
+    cmp "$sys_root/fs/cgroup/cpu/limited/cpu.cfs_quota_us" \
+        "$facts/static/cgroup/v1/cpu/000-leaf/cpu.cfs_quota_us" || \
+        fail 'separate cpuacct hierarchy was mistaken for the CPU controller'
+}
+
+test_hybrid_cgroup_collects_v2_and_v1_controllers() {
+    local root="$TEST_ROOT/cgroup-hybrid" pid=4950 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    mkdir -p "$sys_root/fs/cgroup/cpu,cpuacct/demo" \
+        "$sys_root/fs/cgroup/memory/demo" "$sys_root/fs/cgroup/pids/demo"
+    printf '0::/demo\n2:cpu,cpuacct:/demo\n3:memory:/demo\n4:pids:/demo\n' \
+        > "$proc_root/$pid/cgroup"
+    printf '%s\n' \
+        '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw' \
+        '30 23 0:27 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct' \
+        '31 23 0:28 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory' \
+        '32 23 0:29 / /sys/fs/cgroup/pids rw - cgroup cgroup rw,pids' \
+        > "$proc_root/$pid/mountinfo"
+    printf '150000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.cfs_quota_us"
+    printf '100000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.cfs_period_us"
+    printf '%s\n' "$((3 * 1024 * 1024 * 1024))" \
+        > "$sys_root/fs/cgroup/memory/demo/memory.limit_in_bytes"
+    printf '80\n' > "$sys_root/fs/cgroup/pids/demo/pids.max"
+    facts="$TEST_ROOT/cgroup-hybrid-facts"
+
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/cgroup-hybrid.out" \
+        2> "$TEST_ROOT/cgroup-hybrid.err"
+
+    assert_contains $'v2\tunified\t0\tv2/000-leaf' "$facts/static/cgroup/layout.tsv"
+    assert_contains $'v1\tcpu\t0\tv1/cpu/000-leaf' "$facts/static/cgroup/layout.tsv"
+    assert_contains $'v1\tmemory\t0\tv1/memory/000-leaf' "$facts/static/cgroup/layout.tsv"
+    assert_contains $'v1\tpids\t0\tv1/pids/000-leaf' "$facts/static/cgroup/layout.tsv"
+}
+
+test_pid_is_anchored_before_static_process_probes() {
+    local root="$TEST_ROOT/pid-static-reuse" pid=4951 values
+    local proc_root sys_root etc_root home base fake_bin facts exit_code
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    facts="$TEST_ROOT/pid-static-reuse-facts"
+    cat > "$fake_bin/jcmd" <<EOF
+#!/usr/bin/env bash
+if [[ "\$2" == VM.version ]]; then
+    printf '%s (replacement java) S 1 1 1 0 -1 0 10 0 4 0 100 50 0 0 20 0 25 0 9999 0\n' "$pid" \
+        > "$proc_root/$pid/stat"
+fi
+printf '4242:\nprobe output\n'
+EOF
+    make_executable "$fake_bin/jcmd"
+
+    set +e
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/pid-static-reuse.out" \
+        2> "$TEST_ROOT/pid-static-reuse.err"
+    exit_code=$?
+    set -e
+
+    [[ "$exit_code" == 2 ]] || fail "static PID reuse code=$exit_code expected=2"
+    [[ ! -e "$facts" ]] || fail 'mixed static PID facts were published'
+    assert_contains 'changed during static collection' "$TEST_ROOT/pid-static-reuse.err"
+}
+
+test_unreadable_process_start_time_is_rejected() {
+    local root="$TEST_ROOT/pid-no-starttime" pid=4952 values
+    local proc_root sys_root etc_root home base fake_bin facts exit_code
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    printf 'malformed proc stat\n' > "$proc_root/$pid/stat"
+    facts="$TEST_ROOT/pid-no-starttime-facts"
+
+    set +e
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/pid-no-starttime.out" \
+        2> "$TEST_ROOT/pid-no-starttime.err"
+    exit_code=$?
+    set -e
+
+    [[ "$exit_code" == 2 ]] || fail "missing starttime code=$exit_code expected=2"
+    [[ ! -e "$facts" ]] || fail 'facts with an unverified PID identity were published'
+    assert_contains 'start time' "$TEST_ROOT/pid-no-starttime.err"
+}
+
+test_failed_initial_target_snapshot_is_not_published() {
+    local root="$TEST_ROOT/initial-snapshot-failure" pid=4953 values
+    local proc_root sys_root etc_root home base fake_bin facts exit_code
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    facts="$TEST_ROOT/initial-snapshot-failure-facts"
+    cat > "$fake_bin/jstat" <<EOF
+#!/usr/bin/env bash
+rm -rf -- "$proc_root/$pid"
+printf 'FGC S0 S1 YGC GCT\n2 0 0 7 1.250\n'
+EOF
+    make_executable "$fake_bin/jstat"
+
+    set +e
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/initial-snapshot-failure.out" \
+        2> "$TEST_ROOT/initial-snapshot-failure.err"
+    exit_code=$?
+    set -e
+
+    [[ "$exit_code" == 2 ]] || fail "initial sample failure code=$exit_code expected=2"
+    [[ ! -e "$facts" ]] || fail 'bundle without a safe base snapshot was published'
+    assert_contains 'initial target snapshot' "$TEST_ROOT/initial-snapshot-failure.err"
+}
+
 run_static() {
     test_help_and_validation
+    test_status_url_allows_at_outside_the_authority
     test_static_directory_is_raw_private_and_python_free
     test_static_archive_has_one_private_root
+    test_oversized_source_fact_is_bounded_discarded_and_recorded
+    test_bundle_publication_limits_match_the_offline_analyzer
     test_default_output_is_a_timestamped_archive
     test_multiple_and_non_tomcat_targets_are_rejected
     test_cgroup_v1_hierarchies_are_copied_without_aggregation
+    test_cgroup_v1_cpu_does_not_alias_a_separate_cpuacct_hierarchy
+    test_hybrid_cgroup_collects_v2_and_v1_controllers
+    test_pid_is_anchored_before_static_process_probes
+    test_unreadable_process_start_time_is_rejected
+    test_failed_initial_target_snapshot_is_not_published
 }
 
 test_dynamic_sampling_includes_both_window_endpoints() {
@@ -498,9 +742,13 @@ test_oversized_manager_response_is_discarded() {
     facts="$TEST_ROOT/manager-oversized-facts"
     cat > "$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
-head -c $((2 * 1024 * 1024 + 1)) /dev/zero | tr '\0' x
+set -e
+: "${FAKE_CURL_COMPLETED:?}"
+dd if=/dev/zero bs=1048576 count=4 2>/dev/null
+: > "$FAKE_CURL_COMPLETED"
 EOF
     make_executable "$fake_bin/curl"
+    export FAKE_CURL_COMPLETED="$root/curl-completed"
 
     TOMCAT_COLLECT_CURL="$fake_bin/curl" \
     run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
@@ -508,9 +756,13 @@ EOF
         --status-url 'http://127.0.0.1:8080/manager/status?XML=true' \
         --output-dir "$facts" \
         > "$TEST_ROOT/manager-oversized.out" 2> "$TEST_ROOT/manager-oversized.err"
+    unset FAKE_CURL_COMPLETED
 
+    [[ ! -e "$root/curl-completed" ]] || \
+        fail 'Manager response was fully written before the size limit was checked'
     [[ ! -e "$facts/samples/000000/tomcat/manager-status.xml" ]] || \
         fail 'oversized Manager response was retained'
+    assert_contains $'manager-status\toversized' "$facts/probe-status.tsv"
     assert_contains 'exceeded the size limit' "$facts/capabilities_missing.txt"
 }
 
@@ -539,6 +791,40 @@ test_missing_optional_probes_still_publish_raw_facts() {
         fail 'missing jstat produced a synthetic fact'
 }
 
+test_dynamic_probe_outputs_are_bounded_and_recorded() {
+    local root="$TEST_ROOT/bounded-probes" pid=4900 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    facts="$TEST_ROOT/bounded-probes-facts"
+    cat > "$fake_bin/jstat" <<'EOF'
+#!/usr/bin/env bash
+yes 'FGC S0 S1 YGC GCT 2 0 0 7 1.250'
+EOF
+    make_executable "$fake_bin/jstat"
+    cat > "$fake_bin/ss" <<EOF
+#!/usr/bin/env bash
+yes 'ESTAB 0 0 127.0.0.1:8080 127.0.0.1:50000 users:(("java",pid=$pid,fd=10))'
+EOF
+    make_executable "$fake_bin/ss"
+
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/bounded-probes.out" \
+        2> "$TEST_ROOT/bounded-probes.err"
+
+    [[ ! -e "$facts/samples/000000/jvm/jstat-gcutil.txt" ]] || \
+        fail 'oversized jstat output was retained'
+    [[ ! -e "$facts/samples/000000/net/ss-target.txt" ]] || \
+        fail 'oversized ss output was retained'
+    assert_contains $'jstat-gcutil\toversized' "$facts/probe-status.tsv"
+    assert_contains $'ss-target\toversized' "$facts/probe-status.tsv"
+    assert_contains 'jstat-gcutil exceeded the output size limit' \
+        "$facts/capabilities_missing.txt"
+    assert_contains 'ss-target exceeded the output size limit' \
+        "$facts/capabilities_missing.txt"
+}
+
 run_dynamic() {
     test_dynamic_sampling_includes_both_window_endpoints
     test_pid_disappearance_publishes_an_incomplete_bundle
@@ -546,6 +832,7 @@ run_dynamic() {
     test_manager_credentials_are_not_exposed_or_packaged
     test_oversized_manager_response_is_discarded
     test_missing_optional_probes_still_publish_raw_facts
+    test_dynamic_probe_outputs_are_bounded_and_recorded
 }
 
 if [[ "${TOMCAT_COLLECT_TEST_LIBRARY:-0}" == 1 ]]; then

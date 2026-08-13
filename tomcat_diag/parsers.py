@@ -96,6 +96,8 @@ _SENSITIVE_PROPERTY_NAME_RE = re.compile(
     r"(?:password|passwd|secret|token|credential|keypass|keystorepass)",
     re.IGNORECASE,
 )
+_MAX_SERVER_INFO_BYTES = 64 * 1024
+_MAX_SERVER_INFO_COMPRESSION_RATIO = 100
 
 
 def detect_tomcat_version_from_jar(jar_path: Path) -> Optional[str]:
@@ -104,10 +106,37 @@ def detect_tomcat_version_from_jar(jar_path: Path) -> Optional[str]:
     jar_path = Path(jar_path)
     try:
         with zipfile.ZipFile(jar_path) as archive:
-            payload = archive.read(
+            info = archive.getinfo(
                 "org/apache/catalina/util/ServerInfo.properties"
-            ).decode("latin-1", errors="replace")
-    except (FileNotFoundError, KeyError, PermissionError, OSError, zipfile.BadZipFile):
+            )
+            if (
+                info.is_dir()
+                or info.flag_bits & 0x1
+                or info.file_size < 0
+                or info.file_size > _MAX_SERVER_INFO_BYTES
+                or (
+                    info.file_size > 0
+                    and (
+                        info.compress_size <= 0
+                        or info.file_size
+                        > info.compress_size * _MAX_SERVER_INFO_COMPRESSION_RATIO
+                    )
+                )
+            ):
+                return None
+            with archive.open(info) as source:
+                raw = source.read(_MAX_SERVER_INFO_BYTES + 1)
+            if len(raw) != info.file_size or len(raw) > _MAX_SERVER_INFO_BYTES:
+                return None
+            payload = raw.decode("latin-1", errors="replace")
+    except (
+        FileNotFoundError,
+        KeyError,
+        PermissionError,
+        RuntimeError,
+        OSError,
+        zipfile.BadZipFile,
+    ):
         return None
     for key in ("server.number", "server.info"):
         match = re.search(rf"^{re.escape(key)}\s*=\s*(.+)$", payload, re.MULTILINE)

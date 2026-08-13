@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import csv
+import os
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .bundle import read_manifest
@@ -245,22 +246,39 @@ def _layout_rows(root: Path) -> List[Dict[str, str]]:
         controller = (row.get("controller") or "").strip()
         level = (row.get("level") or "").strip()
         relative = (row.get("path") or "").strip()
-        parts = Path(relative).parts
+        parts = PurePosixPath(relative).parts
+        level_number = _as_int(level)
+        expected_prefix = (
+            ("v2",)
+            if version == "v2" and controller == "unified"
+            else ("v1", controller)
+            if version == "v1" and controller in {"cpu", "memory", "pids", "blkio"}
+            else ()
+        )
         if (
-            version not in {"v1", "v2"}
-            or not controller
-            or _as_int(level) is None
+            not expected_prefix
+            or level_number is None
+            or level_number < 0
             or not relative
-            or Path(relative).is_absolute()
+            or "\\" in relative
+            or PurePosixPath(relative).is_absolute()
             or any(part in {"", ".", ".."} for part in parts)
+            or parts[: len(expected_prefix)] != expected_prefix
         ):
+            continue
+        cgroup_root = (root / "static/cgroup").resolve()
+        candidate = cgroup_root.joinpath(*parts).resolve(strict=False)
+        try:
+            if os.path.commonpath((str(cgroup_root), str(candidate))) != str(cgroup_root):
+                continue
+        except ValueError:
             continue
         rows.append(
             {
                 "version": version,
                 "controller": controller,
                 "level": level,
-                "path": relative.replace("\\", "/"),
+                "path": relative,
             }
         )
     return sorted(rows, key=lambda row: (row["controller"], int(row["level"])))

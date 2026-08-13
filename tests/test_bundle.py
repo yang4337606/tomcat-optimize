@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import os
 import tarfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import tomcat_diag.bundle as bundle
@@ -56,6 +57,40 @@ class BundleDirectoryTests(unittest.TestCase):
             with self.assertRaises(BundleError):
                 validate_bundle_directory(root)
 
+    def test_directory_member_limit_is_enforced_without_eager_enumeration(self):
+        class TooManyEntries:
+            def __init__(self):
+                self.index = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.index > bundle.MAX_MEMBER_COUNT:
+                    raise AssertionError("scandir was exhausted past the member limit")
+                self.index += 1
+                return SimpleNamespace(
+                    path=f"/virtual/fact-{self.index}",
+                    stat=lambda **_kwargs: SimpleNamespace(
+                        st_mode=0o100600,
+                        st_size=0,
+                    ),
+                )
+
+        with TemporaryDirectory() as directory:
+            entries = TooManyEntries()
+            with patch.object(bundle.os, "scandir", return_value=entries):
+                with self.assertRaisesRegex(BundleError, "too many entries"):
+                    validate_bundle_directory(Path(directory))
+
+            self.assertEqual(entries.index, bundle.MAX_MEMBER_COUNT + 1)
+
 
 class BundleArchiveTests(unittest.TestCase):
     def make_archive(self, directory: str, members) -> Path:
@@ -91,6 +126,22 @@ class BundleArchiveTests(unittest.TestCase):
                 )
 
             self.assertFalse(extracted_parent.exists())
+
+    def test_archive_validation_does_not_eagerly_enumerate_all_headers(self):
+        with TemporaryDirectory() as directory:
+            fact = tarfile.TarInfo("tomcat-facts-v1/static/host/uname.txt")
+            archive = self.make_archive(directory, [(fact, b"6.8.0\n")])
+
+            with patch.object(
+                tarfile.TarFile,
+                "getmembers",
+                side_effect=AssertionError("eager archive enumeration"),
+            ):
+                with open_bundle(archive) as root:
+                    self.assertEqual(
+                        (root / "static/host/uname.txt").read_bytes(),
+                        b"6.8.0\n",
+                    )
 
     def test_archive_rejects_path_escape_and_multiple_roots(self):
         names = (

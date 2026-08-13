@@ -7,7 +7,7 @@ set -uo pipefail
 umask 077
 export LC_ALL=C
 
-VERSION="1.0.0-dev"
+VERSION="1.0.0"
 SCHEMA="tomcat-facts-v1"
 CATALINA_HOME_ARG=""
 CATALINA_BASE_ARG=""
@@ -25,6 +25,10 @@ INCOMPLETE=0
 SUCCESSFUL_SAMPLES=0
 FAILED_SAMPLES=0
 SAMPLE_INTERVAL=5
+MAX_FACT_BYTES=$((64 * 1024 * 1024))
+MAX_BUNDLE_ARCHIVE_BYTES=$((128 * 1024 * 1024))
+MAX_BUNDLE_MEMBER_COUNT=10000
+MAX_BUNDLE_EXPANDED_BYTES=$((512 * 1024 * 1024))
 
 if ((BASH_VERSINFO[0] < 4)); then
     printf 'error: Bash 4 or newer is required\n' >&2
@@ -155,13 +159,14 @@ fi
 [[ "$TARGET_PID" =~ ^[0-9]*$ ]] || die "--pid must be a positive integer"
 [[ "$TARGET_PID" != 0 ]] || die "--pid must be a positive integer"
 [[ -z "$OUTPUT" || -z "$OUTPUT_DIR" ]] || die "--output and --output-dir are mutually exclusive"
-if [[ "$STATUS_URL" =~ ://[^/@:]+:[^/@]+@ ]]; then
-    die "--status-url must not contain embedded credentials"
-fi
 case "$STATUS_URL" in
     *$'\t'*|*$'\r'*|*$'\n'*) die "--status-url must not contain control characters" ;;
 esac
 if [[ -n "$STATUS_URL" ]]; then
+    status_authority=${STATUS_URL#*://}
+    status_authority=${status_authority%%[/?#]*}
+    [[ "$status_authority" != *@* ]] || \
+        die "--status-url must not contain embedded credentials"
     case "$STATUS_URL" in
         http://localhost[:/]*|http://127.0.0.1[:/]*|http://\[::1\][:/]*|https://*) ;;
         http://*) die "plain HTTP status URLs are restricted to loopback hosts" ;;
@@ -169,6 +174,7 @@ if [[ -n "$STATUS_URL" ]]; then
     esac
     [[ "$STATUS_URL" != *#* ]] || die "--status-url must not contain a fragment"
 fi
+unset status_authority
 if [[ -n "$STATUS_PASSWORD_FILE" || -n "$STATUS_USER" ]]; then
     [[ -n "$STATUS_URL" ]] || die "Manager credentials require --status-url"
     [[ -n "$STATUS_PASSWORD_FILE" && -n "$STATUS_USER" ]] || \
@@ -191,6 +197,28 @@ if [[ -n "$OUTPUT" ]]; then
 else
     [[ ! -e "$OUTPUT_DIR" ]] || die "output already exists: $OUTPUT_DIR"
     OUTPUT_PARENT=$(dirname -- "$OUTPUT_DIR")
+fi
+if [[ "${TOMCAT_COLLECT_TESTING:-0}" == 1 && -n "${TOMCAT_COLLECT_MAX_FACT_BYTES:-}" ]]; then
+    [[ "$TOMCAT_COLLECT_MAX_FACT_BYTES" =~ ^[1-9][0-9]*$ ]] || \
+        die "test fact size limit must be a positive integer"
+    MAX_FACT_BYTES=$TOMCAT_COLLECT_MAX_FACT_BYTES
+fi
+if [[ "${TOMCAT_COLLECT_TESTING:-0}" == 1 ]]; then
+    if [[ -n "${TOMCAT_COLLECT_MAX_BUNDLE_ARCHIVE_BYTES:-}" ]]; then
+        [[ "$TOMCAT_COLLECT_MAX_BUNDLE_ARCHIVE_BYTES" =~ ^[1-9][0-9]*$ ]] || \
+            die "test archive size limit must be a positive integer"
+        MAX_BUNDLE_ARCHIVE_BYTES=$TOMCAT_COLLECT_MAX_BUNDLE_ARCHIVE_BYTES
+    fi
+    if [[ -n "${TOMCAT_COLLECT_MAX_BUNDLE_MEMBER_COUNT:-}" ]]; then
+        [[ "$TOMCAT_COLLECT_MAX_BUNDLE_MEMBER_COUNT" =~ ^[1-9][0-9]*$ ]] || \
+            die "test member count limit must be a positive integer"
+        MAX_BUNDLE_MEMBER_COUNT=$TOMCAT_COLLECT_MAX_BUNDLE_MEMBER_COUNT
+    fi
+    if [[ -n "${TOMCAT_COLLECT_MAX_BUNDLE_EXPANDED_BYTES:-}" ]]; then
+        [[ "$TOMCAT_COLLECT_MAX_BUNDLE_EXPANDED_BYTES" =~ ^[1-9][0-9]*$ ]] || \
+            die "test expanded size limit must be a positive integer"
+        MAX_BUNDLE_EXPANDED_BYTES=$TOMCAT_COLLECT_MAX_BUNDLE_EXPANDED_BYTES
+    fi
 fi
 [[ -d "$OUTPUT_PARENT" ]] || die "output parent does not exist: $OUTPUT_PARENT"
 OUTPUT_PARENT=$(cd "$OUTPUT_PARENT" 2>/dev/null && pwd -P) || die "output parent is unavailable"
@@ -261,6 +289,17 @@ pid_matches_requested_instance() {
     return 0
 }
 
+read_process_starttime() {
+    local file=$1 line rest value
+    [[ -r "$file" ]] || return 1
+    IFS= read -r line < "$file" || return 1
+    [[ "$line" == *") "* ]] || return 1
+    rest=${line##*) }
+    value=$(awk '{print $20}' <<< "$rest")
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$value"
+}
+
 discover_matching_pids() {
     local directory pid
     for directory in "$PROC_ROOT"/[0-9]*; do
@@ -316,10 +355,17 @@ elif ((SAMPLE_SECONDS > 0)); then
     die "--sample requires a running Tomcat process"
 fi
 
+TARGET_STARTTIME=""
+if [[ -n "$TARGET_PID" ]]; then
+    TARGET_STARTTIME=$(read_process_starttime "$PROC_ROOT/$TARGET_PID/stat" 2>/dev/null || true)
+    [[ -n "$TARGET_STARTTIME" ]] || \
+        die "cannot read target PID start time; refusing an unverified process snapshot"
+fi
+
 WORK_DIR=$(mktemp -d "$OUTPUT_PARENT/.tomcat-collect.XXXXXX") || die "cannot create staging directory"
 chmod 700 "$WORK_DIR" 2>/dev/null || die "cannot secure staging directory"
 FACT_ROOT="$WORK_DIR/$SCHEMA"
-mkdir -m 700 -p "$FACT_ROOT/static/host" "$FACT_ROOT/static/target" \
+mkdir -p "$FACT_ROOT/static/host" "$FACT_ROOT/static/target" \
     "$FACT_ROOT/static/tomcat" "$FACT_ROOT/static/jvm" "$FACT_ROOT/static/sysctl" \
     "$FACT_ROOT/static/cgroup" "$FACT_ROOT/samples"
 : > "$FACT_ROOT/capabilities_missing.txt"
@@ -339,15 +385,29 @@ record_capability() {
 }
 
 copy_fact() {
-    local probe=$1 source=$2 relative=$3 required=${4:-0} destination
+    local probe=$1 source=$2 relative=$3 required=${4:-0} destination temporary size
     destination="$FACT_ROOT/$relative"
-    mkdir -m 700 -p "$(dirname -- "$destination")"
-    if [[ -f "$source" && -r "$source" ]] && cp -- "$source" "$destination" 2>/dev/null; then
-        chmod 600 "$destination" 2>/dev/null || true
-        record_probe_status "$probe" ok
-        return 0
+    mkdir -p "$(dirname -- "$destination")"
+    temporary="$destination.tmp.$$"
+    if [[ -f "$source" && -r "$source" ]]; then
+        if ! head -c "$((MAX_FACT_BYTES + 1))" -- "$source" > "$temporary" 2>/dev/null; then
+            rm -f -- "$temporary"
+        else
+            size=$(wc -c < "$temporary" 2>/dev/null || true)
+            if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > MAX_FACT_BYTES)); then
+                rm -f -- "$temporary"
+                record_probe_status "$probe" oversized
+                record_capability "$probe exceeded the output size limit"
+                ((required == 0)) || return 1
+                return 0
+            fi
+            chmod 600 "$temporary" 2>/dev/null || true
+            mv -- "$temporary" "$destination"
+            record_probe_status "$probe" ok
+            return 0
+        fi
     fi
-    rm -f -- "$destination"
+    rm -f -- "$temporary" "$destination"
     record_probe_status "$probe" unavailable
     record_capability "$probe is unavailable"
     ((required == 0)) || return 1
@@ -424,25 +484,29 @@ capture_command() {
     local probe=$1 relative=$2 maximum=$3 seconds=$4
     shift 4
     local destination temporary size
+    local -a pipeline_status
     destination="$FACT_ROOT/$relative"
-    mkdir -m 700 -p "$(dirname -- "$destination")"
+    mkdir -p "$(dirname -- "$destination")"
     temporary="$destination.tmp.$$"
     if [[ -z "$TIMEOUT_BIN" ]]; then
         record_probe_status "$probe" unavailable
         record_capability "$probe is unavailable because timeout is missing"
         return 1
     fi
-    if ! "$TIMEOUT_BIN" "$seconds" "$@" > "$temporary" 2>/dev/null; then
-        rm -f -- "$temporary"
-        record_probe_status "$probe" failed
-        record_capability "$probe failed or timed out"
-        return 1
-    fi
+    "$TIMEOUT_BIN" "$seconds" "$@" 2>/dev/null | \
+        head -c "$((maximum + 1))" > "$temporary"
+    pipeline_status=("${PIPESTATUS[@]}")
     size=$(wc -c < "$temporary" 2>/dev/null || printf '%s' 0)
     if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > maximum)); then
         rm -f -- "$temporary"
         record_probe_status "$probe" oversized
         record_capability "$probe exceeded the output size limit"
+        return 1
+    fi
+    if ((pipeline_status[0] != 0 || pipeline_status[1] != 0)); then
+        rm -f -- "$temporary"
+        record_probe_status "$probe" failed
+        record_capability "$probe failed or timed out"
         return 1
     fi
     chmod 600 "$temporary" 2>/dev/null || true
@@ -457,32 +521,75 @@ capture_text_command() {
     capture_command "$probe" "$relative" "$maximum" 3 "$@"
 }
 
+capture_pipeline_command() {
+    local probe=$1 relative=$2 maximum=$3 seconds=$4 marker=$5
+    shift 5
+    local destination temporary size
+    local -a pipeline_status
+    destination="$FACT_ROOT/$relative"
+    mkdir -p "$(dirname -- "$destination")"
+    temporary="$destination.tmp.$$"
+    if [[ -z "$TIMEOUT_BIN" ]]; then
+        record_probe_status "$probe" unavailable
+        record_capability "$probe is unavailable because timeout is missing"
+        return 1
+    fi
+    "$TIMEOUT_BIN" "$seconds" "$@" 2>/dev/null | \
+        awk -v marker="$marker" 'index($0, marker)' | \
+        head -c "$((maximum + 1))" > "$temporary"
+    pipeline_status=("${PIPESTATUS[@]}")
+    size=$(wc -c < "$temporary" 2>/dev/null || printf '%s' 0)
+    if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > maximum)); then
+        rm -f -- "$temporary"
+        record_probe_status "$probe" oversized
+        record_capability "$probe exceeded the output size limit"
+        return 1
+    fi
+    if ((pipeline_status[0] != 0 || pipeline_status[1] != 0 || pipeline_status[2] != 0)); then
+        rm -f -- "$temporary"
+        record_probe_status "$probe" failed
+        record_capability "$probe failed or timed out"
+        return 1
+    fi
+    chmod 600 "$temporary" 2>/dev/null || true
+    mv -- "$temporary" "$destination"
+    record_probe_status "$probe" ok
+    return 0
+}
+
 collect_manager_status() {
-    local destination=$1 temporary size
+    local destination=$1 temporary size maximum
+    local -a pipeline_status
     [[ -n "$STATUS_URL" && -n "$CURL_BIN" && -n "$TIMEOUT_BIN" ]] || return 0
     temporary="$destination.tmp.$$"
-    if ! "$TIMEOUT_BIN" 6 "$CURL_BIN" \
+    maximum=$((2 * 1024 * 1024))
+    "$TIMEOUT_BIN" 6 "$CURL_BIN" \
         --config "$STATUS_CURL_CONFIG" \
         --url "$STATUS_URL" \
         --proto '=http,https' \
         --connect-timeout 2 \
         --max-time 4 \
-        --max-filesize $((2 * 1024 * 1024)) \
+        --max-filesize "$maximum" \
         --max-redirs 0 \
         --silent --show-error --fail \
-        > "$temporary" 2>/dev/null; then
+        2>/dev/null | head -c "$((maximum + 1))" > "$temporary"
+    pipeline_status=("${PIPESTATUS[@]}")
+    size=$(wc -c < "$temporary" 2>/dev/null || printf '%s' 0)
+    if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > maximum)); then
         rm -f -- "$temporary"
-        record_capability "Tomcat Manager Status XML could not be sampled"
+        record_probe_status manager-status oversized
+        record_capability "Tomcat Manager Status XML exceeded the size limit"
         return 0
     fi
-    size=$(wc -c < "$temporary" 2>/dev/null || printf '%s' 0)
-    if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > 2 * 1024 * 1024)); then
+    if ((pipeline_status[0] != 0 || pipeline_status[1] != 0)); then
         rm -f -- "$temporary"
-        record_capability "Tomcat Manager Status XML exceeded the size limit"
+        record_probe_status manager-status failed
+        record_capability "Tomcat Manager Status XML could not be sampled"
         return 0
     fi
     chmod 600 "$temporary" 2>/dev/null || true
     mv -- "$temporary" "$destination"
+    record_probe_status manager-status ok
 }
 
 prepare_status_curl_config
@@ -570,7 +677,7 @@ v1_controller_path() {
         [[ -n "$id" && -n "$controllers" && "$path" == /* ]] || continue
         IFS=, read -r -a controller_items <<< "$controllers"
         for item in "${controller_items[@]}"; do
-            if [[ "$item" == "$wanted" || ( "$wanted" == cpu && "$item" == cpuacct ) ]]; then
+            if [[ "$item" == "$wanted" ]]; then
                 printf '%s\n' "$path"
                 return 0
             fi
@@ -597,7 +704,7 @@ v1_mount_path() {
         [[ "$fs_type" == cgroup ]] || continue
         IFS=, read -r -a super_items <<< "$super_options"
         for option in "${super_items[@]}"; do
-            if [[ "$option" == "$wanted" || ( "$wanted" == cpu && "$option" == cpuacct ) ]]; then
+            if [[ "$option" == "$wanted" ]]; then
                 case "$mount_point" in
                     /sys/*) printf '%s%s\n' "$SYS_ROOT" "${mount_point#/sys}" ;;
                     *) printf '%s\n' "$mount_point" ;;
@@ -678,7 +785,10 @@ copy_cgroup_files() {
     done
 }
 
-if discover_cgroup_v2 || discover_cgroup_v1; then
+CGROUP_FOUND=0
+discover_cgroup_v2 && CGROUP_FOUND=1
+discover_cgroup_v1 && CGROUP_FOUND=1
+if ((CGROUP_FOUND)); then
     {
         printf 'version\tcontroller\tlevel\tpath\n'
         declare -A controller_levels=()
@@ -696,29 +806,23 @@ else
     record_capability "cgroup hierarchy could not be routed"
 fi
 
-read_process_starttime() {
-    local file=$1 line rest
-    [[ -r "$file" ]] || return 1
-    IFS= read -r line < "$file" || return 1
-    rest=${line##*) }
-    awk '{print $20}' <<< "$rest"
-}
-
-TARGET_STARTTIME=""
 if [[ -n "$TARGET_PID" ]]; then
-    TARGET_STARTTIME=$(read_process_starttime "$PROC_ROOT/$TARGET_PID/stat" 2>/dev/null || true)
+    current_start=$(read_process_starttime "$PROC_ROOT/$TARGET_PID/stat" 2>/dev/null || true)
+    if [[ -z "$current_start" || "$current_start" != "$TARGET_STARTTIME" ]]; then
+        die "target PID changed during static collection; refusing mixed process facts"
+    fi
 fi
 
 collect_sample() {
     local number=$1 sample_tmp sample_final current_start fd
     printf -v sample_final '%s/samples/%06d' "$FACT_ROOT" "$number"
     sample_tmp="$sample_final.tmp.$$"
-    mkdir -m 700 -p "$sample_tmp/target" "$sample_tmp/host" "$sample_tmp/pressure" \
+    mkdir -p "$sample_tmp/target" "$sample_tmp/host" "$sample_tmp/pressure" \
         "$sample_tmp/net" "$sample_tmp/jvm" "$sample_tmp/tomcat" "$sample_tmp/cgroup"
     if [[ -n "$TARGET_PID" ]]; then
         [[ -d "$PROC_ROOT/$TARGET_PID" ]] || { rm -rf -- "$sample_tmp"; return 3; }
         current_start=$(read_process_starttime "$PROC_ROOT/$TARGET_PID/stat" 2>/dev/null || true)
-        if [[ -n "$TARGET_STARTTIME" && "$current_start" != "$TARGET_STARTTIME" ]]; then
+        if [[ -z "$current_start" || "$current_start" != "$TARGET_STARTTIME" ]]; then
             rm -rf -- "$sample_tmp"
             return 3
         fi
@@ -749,14 +853,15 @@ collect_sample() {
     cp -- "$PROC_ROOT/net/netstat" "$sample_tmp/net/netstat" 2>/dev/null || true
     cp -- "$PROC_ROOT/sys/net/netfilter/nf_conntrack_count" "$sample_tmp/net/conntrack-count" 2>/dev/null || true
     if [[ -n "$TARGET_PID" && -n "$JSTAT_BIN" && -n "$TIMEOUT_BIN" ]]; then
-        "$TIMEOUT_BIN" 3 "$JSTAT_BIN" -gcutil "$TARGET_PID" \
-            > "$sample_tmp/jvm/jstat-gcutil.txt" 2>/dev/null || \
-            rm -f -- "$sample_tmp/jvm/jstat-gcutil.txt"
+        capture_command jstat-gcutil \
+            "${sample_tmp#"$FACT_ROOT"/}/jvm/jstat-gcutil.txt" \
+            $((1024 * 1024)) 3 "$JSTAT_BIN" -gcutil "$TARGET_PID" || true
     fi
     if [[ -n "$TARGET_PID" && -n "$SS_BIN" && -n "$TIMEOUT_BIN" ]]; then
-        "$TIMEOUT_BIN" 3 "$SS_BIN" -Htanp 2>/dev/null | \
-            awk -v marker="pid=$TARGET_PID," 'index($0, marker)' \
-            > "$sample_tmp/net/ss-target.txt" || true
+        capture_pipeline_command ss-target \
+            "${sample_tmp#"$FACT_ROOT"/}/net/ss-target.txt" \
+            $((4 * 1024 * 1024)) 3 "pid=$TARGET_PID," \
+            "$SS_BIN" -Htanp || true
     fi
     collect_manager_status "$sample_tmp/tomcat/manager-status.xml"
     if ((${#CGROUP_SOURCES[@]} > 0)); then
@@ -765,7 +870,7 @@ collect_sample() {
         for ((index = 0; index < ${#CGROUP_SOURCES[@]}; index++)); do
             source=${CGROUP_SOURCES[$index]}
             relative=${CGROUP_RELATIVES[$index]}
-            mkdir -m 700 -p "$sample_tmp/cgroup/$relative"
+            mkdir -p "$sample_tmp/cgroup/$relative"
             for filename in "${dynamic_files[@]}"; do
                 [[ -f "$source/$filename" ]] || continue
                 cp -- "$source/$filename" "$sample_tmp/cgroup/$relative/$filename" 2>/dev/null || true
@@ -774,7 +879,7 @@ collect_sample() {
     fi
     if [[ -n "$TARGET_PID" ]]; then
         current_start=$(read_process_starttime "$PROC_ROOT/$TARGET_PID/stat" 2>/dev/null || true)
-        if [[ -n "$TARGET_STARTTIME" && "$current_start" != "$TARGET_STARTTIME" ]]; then
+        if [[ -z "$current_start" || "$current_start" != "$TARGET_STARTTIME" ]]; then
             rm -rf -- "$sample_tmp"
             return 3
         fi
@@ -796,6 +901,9 @@ if collect_sample 0; then
         : > "$TOMCAT_COLLECT_SAMPLE_MARKER"
     fi
 else
+    if [[ -n "$TARGET_PID" ]]; then
+        die "initial target snapshot failed; no bundle was published"
+    fi
     FAILED_SAMPLES=1
     INCOMPLETE=1
 fi
@@ -847,13 +955,41 @@ chmod 600 "$FACT_ROOT/manifest.tsv"
 find "$FACT_ROOT" -type d -exec chmod 700 {} + 2>/dev/null || true
 find "$FACT_ROOT" -type f -exec chmod 600 {} + 2>/dev/null || true
 
+validate_bundle_for_publication() {
+    local member_count metrics expanded largest
+    if ! member_count=$(find "$FACT_ROOT" -print 2>/dev/null | wc -l | tr -d '[:space:]'); then
+        die "bundle member count could not be calculated"
+    fi
+    [[ "$member_count" =~ ^[0-9]+$ ]] || die "bundle member count could not be calculated"
+    ((member_count <= MAX_BUNDLE_MEMBER_COUNT)) || \
+        die "bundle exceeds the analyzer member count limit"
+
+    if ! metrics=$(find "$FACT_ROOT" -type f -printf '%s\n' 2>/dev/null | \
+        awk '{ total += $1; if ($1 > largest) largest = $1 } END { printf "%.0f %.0f\n", total, largest }'); then
+        die "bundle size could not be calculated"
+    fi
+    read -r expanded largest <<< "$metrics"
+    [[ "$expanded" =~ ^[0-9]+$ && "$largest" =~ ^[0-9]+$ ]] || \
+        die "bundle size could not be calculated"
+    ((largest <= MAX_FACT_BYTES)) || die "bundle member exceeds the analyzer size limit"
+    ((expanded <= MAX_BUNDLE_EXPANDED_BYTES)) || \
+        die "bundle exceeds the analyzer expanded size limit"
+}
+
+validate_bundle_for_publication
+
 publish_archive() {
-    local temporary
+    local temporary size
     temporary=$(mktemp "$OUTPUT_PARENT/.tomcat-facts.archive.XXXXXX") || return 1
     chmod 600 "$temporary" 2>/dev/null || { rm -f -- "$temporary"; return 1; }
     if ! tar -C "$WORK_DIR" -czf "$temporary" "$SCHEMA"; then
         rm -f -- "$temporary"
         return 1
+    fi
+    size=$(wc -c < "$temporary" 2>/dev/null || printf '%s' 0)
+    if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > MAX_BUNDLE_ARCHIVE_BYTES)); then
+        rm -f -- "$temporary"
+        die "bundle exceeds the analyzer archive size limit"
     fi
     chmod 600 "$temporary" 2>/dev/null || true
     if ! (set -o noclobber; ln -- "$temporary" "$OUTPUT") 2>/dev/null; then

@@ -48,30 +48,32 @@ def _validate_directory_tree(root: Path) -> None:
     while pending:
         directory = pending.pop()
         try:
-            entries = list(os.scandir(directory))
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > MAX_MEMBER_COUNT:
+                        raise BundleError("bundle contains too many entries")
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        raise BundleError("bundle entry cannot be inspected") from exc
+                    if stat.S_ISLNK(info.st_mode):
+                        raise BundleError("bundle links are not allowed")
+                    path = Path(entry.path)
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                        continue
+                    if not stat.S_ISREG(info.st_mode):
+                        raise BundleError("bundle special files are not allowed")
+                    if info.st_size < 0 or info.st_size > MAX_MEMBER_BYTES:
+                        raise BundleError("bundle entry exceeds the size limit")
+                    expanded += info.st_size
+                    if expanded > MAX_EXPANDED_BYTES:
+                        raise BundleError("bundle exceeds the expanded size limit")
+        except BundleError:
+            raise
         except OSError as exc:
             raise BundleError("bundle directory cannot be inspected") from exc
-        for entry in entries:
-            count += 1
-            if count > MAX_MEMBER_COUNT:
-                raise BundleError("bundle contains too many entries")
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                raise BundleError("bundle entry cannot be inspected") from exc
-            if stat.S_ISLNK(info.st_mode):
-                raise BundleError("bundle links are not allowed")
-            path = Path(entry.path)
-            if stat.S_ISDIR(info.st_mode):
-                pending.append(path)
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise BundleError("bundle special files are not allowed")
-            if info.st_size < 0 or info.st_size > MAX_MEMBER_BYTES:
-                raise BundleError("bundle entry exceeds the size limit")
-            expanded += info.st_size
-            if expanded > MAX_EXPANDED_BYTES:
-                raise BundleError("bundle exceeds the expanded size limit")
 
 
 def read_manifest(root: Path) -> Dict[str, str]:
@@ -141,7 +143,7 @@ def _validated_members(archive: tarfile.TarFile) -> List[Tuple[tarfile.TarInfo, 
     members: List[Tuple[tarfile.TarInfo, Tuple[str, ...]]] = []
     names = set()
     expanded = 0
-    for member in archive.getmembers():
+    for member in archive:
         if len(members) >= MAX_MEMBER_COUNT:
             raise BundleError("archive contains too many members")
         parts = _safe_member_parts(member)

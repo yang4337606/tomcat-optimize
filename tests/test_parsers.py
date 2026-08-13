@@ -22,6 +22,51 @@ class ParserTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
+    def test_tomcat_version_ignores_oversized_server_info_zip_entry(self):
+        with TemporaryDirectory() as directory:
+            jar = Path(directory) / "catalina.jar"
+            with zipfile.ZipFile(jar, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "org/apache/catalina/util/ServerInfo.properties",
+                    "server.number=9.0.120.0\n" + ("x" * (65 * 1024)),
+                )
+
+            version = detect_tomcat_version_from_jar(jar)
+
+        self.assertIsNone(version)
+
+    def test_tomcat_version_ignores_extreme_zip_compression_ratio(self):
+        with TemporaryDirectory() as directory:
+            jar = Path(directory) / "catalina.jar"
+            with zipfile.ZipFile(jar, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "org/apache/catalina/util/ServerInfo.properties",
+                    "server.number=9.0.120.0\n" + ("x" * (32 * 1024)),
+                )
+
+            version = detect_tomcat_version_from_jar(jar)
+
+        self.assertIsNone(version)
+
+    def test_tomcat_version_ignores_encrypted_server_info_entry(self):
+        with TemporaryDirectory() as directory:
+            jar = Path(directory) / "catalina.jar"
+            with zipfile.ZipFile(jar, "w") as archive:
+                archive.writestr(
+                    "org/apache/catalina/util/ServerInfo.properties",
+                    "server.number=9.0.120.0\n",
+                )
+            payload = bytearray(jar.read_bytes())
+            central = payload.index(b"PK\x01\x02")
+            local = payload.index(b"PK\x03\x04")
+            payload[central + 8 : central + 10] = (1).to_bytes(2, "little")
+            payload[local + 6 : local + 8] = (1).to_bytes(2, "little")
+            jar.write_bytes(payload)
+
+            version = detect_tomcat_version_from_jar(jar)
+
+        self.assertIsNone(version)
+
     def test_connector_uses_executor_instead_of_local_max_threads(self):
         parsed = parse_server_xml(FIXTURES / "executor.xml")
 

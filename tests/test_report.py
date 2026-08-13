@@ -21,6 +21,7 @@ class ReportTests(unittest.TestCase):
                 "kernel_release": "5.14.0-test.el9.x86_64",
                 "architecture": "x86_64",
                 "tomcat_version": "11.0.24",
+                "catalina_home": "/opt/private/customer-a/tomcat",
                 "catalina_base": "/srv/tomcat/app",
                 "sample_started_at": "2026-08-12T14:00:00+08:00",
                 "sample_ended_at": "2026-08-12T14:01:00+08:00",
@@ -90,6 +91,20 @@ class ReportTests(unittest.TestCase):
         self.assertIn("os_pretty_name: Rocky Linux 9.7 (Blue Onyx)", report)
         self.assertIn("kernel_release: 5.14.0-test.el9.x86_64", report)
         self.assertIn("architecture: x86_64", report)
+
+    def test_reports_redact_source_paths_but_keep_safe_target_metadata(self):
+        text_report = render_text(self.snapshot, self.findings)
+        json_report = json.loads(render_json(self.snapshot, self.findings))
+
+        for secret_path in (
+            "/opt/private/customer-a/tomcat",
+            "/srv/tomcat/app",
+        ):
+            self.assertNotIn(secret_path, text_report)
+            self.assertNotIn(secret_path, json.dumps(json_report, ensure_ascii=False))
+        self.assertEqual(json_report["target"]["catalina_home"], "[REDACTED]")
+        self.assertEqual(json_report["target"]["catalina_base"], "[REDACTED]")
+        self.assertIn("pid: 123", text_report)
 
     def test_analyzer_can_render_to_stdout_for_secure_shell_publication(self):
         with TemporaryDirectory() as directory:

@@ -1,5 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import os
 import unittest
 import zipfile
 
@@ -492,6 +493,39 @@ class RawLinuxParserTests(unittest.TestCase):
 
 
 class RawCgroupTests(RawBundleFixtureMixin, unittest.TestCase):
+    def test_layout_rejects_backslash_paths_instead_of_normalizing_them(self):
+        with TemporaryDirectory() as directory:
+            root = self.make_static_bundle(Path(directory))
+            self.write(
+                root,
+                "static/cgroup/layout.tsv",
+                "version\tcontroller\tlevel\tpath\n"
+                "v2\tunified\t0\tv2\\000-leaf\n",
+            )
+            self.write(root, "static/cgroup/v2/000-leaf/pids.max", "7\n")
+
+            snapshot = load_raw_snapshot(root)
+
+        self.assertIsNone(snapshot.cgroup_pids_limit)
+
+    @unittest.skipIf(os.name == "nt", "backslash traversal is Linux-specific")
+    def test_layout_path_cannot_escape_the_bundle_cgroup_directory(self):
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = self.make_static_bundle(base / "facts")
+            (root / "static/cgroup/v2").mkdir(parents=True)
+            self.write(base, "outside/pids.max", "7\n")
+            self.write(
+                root,
+                "static/cgroup/layout.tsv",
+                "version\tcontroller\tlevel\tpath\n"
+                "v2\tunified\t0\tv2\\..\\..\\..\\..\\outside\n",
+            )
+
+            snapshot = load_raw_snapshot(root)
+
+        self.assertIsNone(snapshot.cgroup_pids_limit)
+
     def test_v2_uses_tightest_limits_and_keeps_pids_evidence_attributed(self):
         with TemporaryDirectory() as directory:
             snapshot = load_raw_snapshot(
