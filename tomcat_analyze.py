@@ -9,8 +9,10 @@ from pathlib import Path
 import sys
 import tempfile
 
+from tomcat_diag.bundle import BundleError, open_bundle
 from tomcat_diag.input import load_snapshot
 from tomcat_diag.parsers import filter_referenced_system_properties
+from tomcat_diag.raw_input import load_raw_snapshot
 from tomcat_diag.report import render_json, render_text
 from tomcat_diag.rules import evaluate
 from tomcat_diag.status import fetch_status_xml, format_status_lines, format_status_tsv
@@ -30,7 +32,10 @@ def configure_stdout_utf8() -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Analyze read-only Tomcat facts")
+    parser = argparse.ArgumentParser(
+        description="Analyze read-only Tomcat facts", allow_abbrev=False
+    )
+    parser.add_argument("--input", type=Path)
     parser.add_argument("--input-dir", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--format", choices=("text", "json"), default="text")
@@ -108,15 +113,46 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(format_status_lines(sample) if args.status_lines else format_status_tsv(sample))
         return 0
-    if args.input_dir is None or args.output is None:
-        print("error: --input-dir and --output are required for report mode", file=sys.stderr)
+    if args.input is not None and args.input_dir is not None:
+        print("error: --input and --input-dir are mutually exclusive", file=sys.stderr)
         return 2
-    if not args.input_dir.is_dir():
-        print(f"error: input directory does not exist: {args.input_dir}", file=sys.stderr)
+    if args.input is None and args.input_dir is None:
+        print(
+            "error: --input or --input-dir is required for report mode",
+            file=sys.stderr,
+        )
         return 2
-    snapshot = load_snapshot(args.input_dir, args.catalina_base)
-    findings = evaluate(snapshot)
-    content = render_json(snapshot, findings) if args.format == "json" else render_text(snapshot, findings)
+    if args.output is None:
+        print("error: --input/--input-dir and --output are required for report mode", file=sys.stderr)
+        return 2
+
+    if args.input is not None:
+        try:
+            with open_bundle(args.input) as bundle_root:
+                snapshot = load_raw_snapshot(bundle_root)
+                findings = evaluate(snapshot)
+                content = (
+                    render_json(snapshot, findings)
+                    if args.format == "json"
+                    else render_text(snapshot, findings)
+                )
+        except (BundleError, OSError, ValueError) as exc:
+            print(
+                f"error: bundle input could not be analyzed: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        if not args.input_dir.is_dir():
+            print(f"error: input directory does not exist: {args.input_dir}", file=sys.stderr)
+            return 2
+        snapshot = load_snapshot(args.input_dir, args.catalina_base)
+        findings = evaluate(snapshot)
+        content = (
+            render_json(snapshot, findings)
+            if args.format == "json"
+            else render_text(snapshot, findings)
+        )
     if str(args.output) == "-":
         sys.stdout.write(content)
         return 0
