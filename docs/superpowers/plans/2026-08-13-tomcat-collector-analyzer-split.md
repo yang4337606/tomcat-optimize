@@ -19,7 +19,7 @@
 - New directory and archive outputs are private and never overwrite an existing path.
 - Raw bundles are sensitive; reports remain redacted.
 - `tomcat_optimize.sh` is deleted.
-- `tomcat_diagnose.sh` remains byte-identical with SHA-256 `3506b4c77ded354ad0716c4cff471603ff9e83365c9a1fb6e26ed21849a7f7cf`.
+- `tomcat_diagnose.sh` remains byte-identical in Git; its canonical LF SHA-256 is `0e8a31f2369e5af5cb5bed120a4d440b7cbdbac86dfdcfbf32c70732590e4b03` (the Windows CRLF checkout hashes to `3506b4c77ded354ad0716c4cff471603ff9e83365c9a1fb6e26ed21849a7f7cf`).
 - Existing `tomcat_analyze.py` compatibility modes remain callable by the frozen script.
 
 ---
@@ -739,7 +739,7 @@ Use a CentOS 7 container/VM/host if available to verify Bash 4, cgroup v1, tar, 
 
 ~~~bash
 printf '%s  %s\n' \
-  3506b4c77ded354ad0716c4cff471603ff9e83365c9a1fb6e26ed21849a7f7cf \
+  0e8a31f2369e5af5cb5bed120a4d440b7cbdbac86dfdcfbf32c70732590e4b03 \
   tomcat_diagnose.sh | sha256sum -c -
 test ! -e tomcat_optimize.sh
 git status --short

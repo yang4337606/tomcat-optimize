@@ -3,47 +3,88 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Tomcat 性能诊断方法</title>
+  <title>Tomcat 只读采集与离线诊断</title>
   <style>
-    :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.6; }
-    body { max-width: 900px; margin: 0 auto; padding: 2rem 1rem 4rem; }
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.65; }
+    body { max-width: 920px; margin: 0 auto; padding: 2rem 1rem 4rem; }
     h1, h2 { line-height: 1.25; }
-    .notice { border-left: 4px solid #238636; padding: .75rem 1rem; background: color-mix(in srgb, #238636 12%, transparent); }
+    .notice { border-left: 4px solid #d29922; padding: .75rem 1rem; background: color-mix(in srgb, #d29922 13%, transparent); }
+    .readonly { border-left-color: #238636; background: color-mix(in srgb, #238636 12%, transparent); }
+    pre { overflow-x: auto; padding: 1rem; background: #7772; border-radius: .4rem; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
     table { border-collapse: collapse; width: 100%; }
     th, td { border: 1px solid #7776; padding: .6rem; text-align: left; vertical-align: top; }
-    code { background: #7772; padding: .1rem .25rem; }
     a { color: #2f81f7; }
   </style>
 </head>
 <body>
-  <h1>Tomcat 性能诊断方法</h1>
-  <p class="notice"><strong>READ-ONLY：</strong>本项目只观察 OS、cgroup、JVM 和 Tomcat 指标并给出建议，不修改参数、不重启服务，也不提供可直接执行的批量调参命令。</p>
+  <h1>Tomcat 只读采集与离线诊断</h1>
+  <p class="notice readonly"><strong>READ-ONLY：</strong>本项目只读取 OS、内核/cgroup、JVM 和 Tomcat 事实并给出建议，不修改参数、配置或服务，也不制造压测流量。</p>
+  <p class="notice"><strong>敏感数据：</strong>原始采集包可能包含 server.xml、内部路径、JVM 属性、URL、令牌或凭据。它不是脱敏报告，必须通过受控通道传输并按敏感数据保管。</p>
+
+  <h2>推荐的两阶段流程</h2>
+  <h3>1. 服务器只采集</h3>
+  <pre><code>chmod +x tomcat_collect.sh
+./tomcat_collect.sh \
+  --catalina-home /opt/tomcat \
+  --catalina-base /srv/tomcat/app1 \
+  --pid 12345 \
+  --sample 60 \
+  --output ./tomcat-facts-app1.tar.gz</code></pre>
+  <p>采集器只依赖 Bash 4+ 和 Linux 基础工具，不调用 Python，也不解析 XML 或计算优化值。省略 <code>--sample</code> 为静态采集；10～300 秒采样用于故障窗口和性能瓶颈排查。</p>
+
+  <h3>2. 安全传输后离线分析</h3>
+  <pre><code>python3 tomcat_analyze.py \
+  --input ./tomcat-facts-app1.tar.gz \
+  --format text \
+  --output ./tomcat-diagnosis-app1.txt</code></pre>
+  <p>Python 3.8+ 分析器校验包结构，解析原始数据，把 OS 资源、内核参数、cgroup、JVM 和 Tomcat Connector/Executor 联动起来。分析时不需要连接原服务器。</p>
+
+  <h3>目录模式</h3>
+  <pre><code>./tomcat_collect.sh \
+  --catalina-home /opt/tomcat \
+  --catalina-base /srv/tomcat/app1 \
+  --pid 12345 \
+  --output-dir ./tomcat-facts-app1
+
+python3 tomcat_analyze.py \
+  --input ./tomcat-facts-app1 \
+  --format json \
+  --output ./tomcat-diagnosis-app1.json</code></pre>
+
+  <h2>组件边界</h2>
+  <table>
+    <thead><tr><th>组件</th><th>职责</th></tr></thead>
+    <tbody>
+      <tr><td><code>tomcat_collect.sh</code></td><td>服务器端 Bash 原始采集，不解析、不计算建议。</td></tr>
+      <tr><td><code>tomcat_analyze.py</code></td><td>离线校验、解析、联动诊断、脱敏和报告。</td></tr>
+      <tr><td><code>tomcat_diagnose.sh</code></td><td>保留不变的旧式一体化入口；采集和 Python 分析都在服务器运行。</td></tr>
+    </tbody>
+  </table>
 
   <h2>证据优先</h2>
-  <p>单独看到 <code>maxThreads</code>、<code>Xmx</code> 或某个 sysctl 值，不能证明它造成了性能问题。诊断会区分配置容量冲突、运行时疑点、已确认瓶颈和数据不足。</p>
+  <p>单独看到 <code>maxThreads</code>、<code>Xmx</code> 或某个 sysctl 值，不能证明它造成性能问题。报告使用四种状态：</p>
   <table>
     <thead><tr><th>状态</th><th>含义</th></tr></thead>
     <tbody>
       <tr><td>CONFIRMED</td><td>采样窗口内有直接证据，例如 OOM、监听溢出或持续线程池饱和。</td></tr>
-      <tr><td>SUSPECTED</td><td>容量链不一致或短时高压，需要扩大采样并关联业务延迟。</td></tr>
+      <tr><td>SUSPECTED</td><td>容量链冲突或短时压力，需要扩大采样并关联业务延迟。</td></tr>
       <tr><td>OK</td><td>本次窗口没有观察到限制，不代表所有时段都正常。</td></tr>
-      <tr><td>UNKNOWN</td><td>缺少必要运行数据，工具不猜测。</td></tr>
+      <tr><td>UNKNOWN</td><td>缺少必要数据，工具拒绝猜测，也不会把缺失值当成零。</td></tr>
     </tbody>
   </table>
 
-  <h2>高价值检查</h2>
+  <h2>兼容性与安全</h2>
   <ul>
-    <li>Tomcat：多实例识别、<code>CATALINA_BASE</code>、Connector/Executor 的有效线程与连接容量。</li>
-    <li>JVM：cgroup 有效内存、堆与 RSS、本地内存余量、GC 时间和 Full GC 增量。</li>
-    <li>OS：进程 FD、监听溢出、TCP 重传、conntrack、CPU throttling、OOM 与 PSI。</li>
-    <li>可选 Status XML：线程池 P95、连续饱和和请求/error/processingTime 窗口增量。</li>
+    <li>支持 cgroup v1/v2；CentOS 7 路径由 Bash 4 和 cgroup v1 fixture 覆盖，但尚未完成真实 CentOS 7 主机验证。</li>
+    <li>解析测试覆盖 Tomcat 8.0、8.5、9.0、10.1 和 11.0，以及 NIO/NIO2、共享或自定义 Executor 和属性占位符。</li>
+    <li>目标路径不会被覆盖；原始目录为 0700，文件、归档和报告为 0600。</li>
+    <li>可选 jcmd、jstat、ss、timeout 或 curl 缺失时，基础包仍可生成，相关结论降为 UNKNOWN。</li>
+    <li>分析完成后，应按组织策略安全删除不再需要的原始包和临时副本。</li>
   </ul>
 
   <h2>为什么不提供万能值</h2>
-  <p>连接队列、文件描述符、堆大小和线程数相互制约，也受下游连接池、响应时间、容器配额和负载形态影响。项目不会使用固定堆百分比、固定文件句柄数或 CPU 核数乘常数。每项建议都应由实测峰值、透明安全余量及调整后的验证指标支持。</p>
-
-  <h2>使用</h2>
-  <p>主入口为 <code>tomcat_diagnose.sh</code>。默认静态检查；需要判断当前性能不佳原因时，在代表性业务负载期间使用 <code>--sample 60</code>。完整参数、安全边界和报告解释请阅读仓库 README。</p>
+  <p>线程、连接队列、文件描述符、堆、直接内存、cgroup 配额和下游连接池相互制约。工具不会默认给出固定堆比例、固定句柄数或 CPU 核数乘常数，也不会仅凭协议名称建议从 NIO 切换到 NIO2。</p>
 
   <h2>官方资料</h2>
   <ul>

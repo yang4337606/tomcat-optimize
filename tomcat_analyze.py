@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze facts captured by tomcat_diagnose.sh without changing the host."""
+"""Analyze a raw tomcat_collect.sh bundle without changing the source host."""
 
 from __future__ import annotations
 

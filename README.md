@@ -1,87 +1,116 @@
 # Tomcat 性能诊断工具
 
-这是一个面向 Linux 的 **只读** Tomcat 性能诊断工具。它检查 OS、cgroup、JVM 和 Tomcat Connector 的容量链，并可选在一段业务负载窗口内采样运行指标，然后输出有证据的优化建议。
+这是一个面向 Linux 的只读诊断工具：采集 OS、内核/cgroup、JVM 和 Tomcat 的事实，离线生成有证据的优化建议。它不会修改参数、配置文件或服务状态，也不会自动压测。
 
-> READ-ONLY：工具不会修改任何 OS、JVM 或 Tomcat 参数，不会编辑配置、开启 JMX/Manager、重启服务或制造压测流量。
+推荐使用“服务器采集 + 离线分析”两阶段流程。服务器端只有 Bash 负责原始信息采集，所有解析、联动判断、阈值计算和报告生成都由 Python 完成。
 
-## 为什么不是“自动优化”
+> 原始采集包可能包含 `server.xml`、内部路径、JVM 属性、URL、令牌或凭据。它不是已脱敏报告，必须按敏感数据传输和保管。
 
-`maxThreads=200`、`somaxconn=4096` 或 `Xmx=4g` 本身不能说明性能有问题。是否需要调整取决于实际线程池占用、连接积压、GC、cgroup 配额、文件描述符和资源压力。工具因此把结论分成四类：
+## 推荐用法
 
-- `CONFIRMED`：运行数据直接确认当前窗口发生了限制，例如监听溢出、OOM、持续线程池饱和。
-- `SUSPECTED`：配置存在容量冲突或短时压力，需要扩大采样或关联业务指标。
-- `OK`：本次采样窗口内没有发现该项限制；不代表任何时间都不会发生。
-- `UNKNOWN`：缺少必要数据，工具拒绝猜测。
-
-每条结论包含证据、影响、建议和调整后的验证指标。建议不会包含直接修改配置的命令。
-
-## 文件
-
-| 文件 | 作用 |
-|---|---|
-| `tomcat_diagnose.sh` | 主入口：定位实例、执行安全采集和可选动态采样 |
-| `tomcat_analyze.py` | 标准库分析器：解析 XML、执行规则、生成报告 |
-| `tomcat_diag/` | 解析、规则、脱敏和报告模块 |
-| `tomcat_optimize.sh` | 旧名称兼容入口，仅转发到只读诊断工具 |
-| `tomcat_optimize_report.html` | 离线方法说明，不包含自动调参命令 |
-
-## 依赖和权限
-
-- Bash 4+
-- Python 3.8+（仅标准库）
-- Linux `/proc`；cgroup v1/v2 均可识别
-- 可选：`timeout`、`ss`、目标 JDK 的 `jcmd` 和 `jstat`
-
-建议使用运行 Tomcat 的同一用户执行，以便读取 `/proc/<pid>` 并使用 JVM 诊断命令。工具不会自动调用 `sudo`。Python 不可用时仍会生成私有的 `INCOMPLETE` 基础报告，但不会声称完成 XML 或综合分析。
-
-已验证的解析范围为 Tomcat 8.0、8.5、9.0、10.1 和 11.0。Tomcat 8.0/8.5 已停止维护；这里的“已验证”只表示诊断工具能识别其 Connector 配置，不表示建议继续在生产使用这些版本。
-
-## 使用方法
-
-先定位目标实例：
+### 1. 在 Tomcat 服务器采集
 
 ```bash
-chmod +x tomcat_diagnose.sh
-./tomcat_diagnose.sh \
-  --catalina-home /opt/tomcat \
-  --catalina-base /srv/tomcat/app1 \
-  --pid 12345 \
-  --output ./tomcat-diagnosis.txt
-```
-
-默认只执行静态检查，不等待。如果服务器有多个 Tomcat 进程，建议始终指定 `--catalina-base` 或 `--pid`；工具无法唯一匹配时会停止，不会分析“第一个 catalina 进程”。
-
-### 可选动态采样
-
-在有代表性的业务负载期间执行：
-
-```bash
-./tomcat_diagnose.sh \
+chmod +x tomcat_collect.sh
+./tomcat_collect.sh \
   --catalina-home /opt/tomcat \
   --catalina-base /srv/tomcat/app1 \
   --pid 12345 \
   --sample 60 \
-  --output ./tomcat-diagnosis-60s.txt
+  --output ./tomcat-facts-app1.tar.gz
 ```
 
-`--sample` 接受 10～300 秒，间隔为 5 秒。动态采样用于判断参数是否正在限制性能，例如：
+`--sample` 可省略，此时只采集静态信息；设置为 10～300 秒时，每 5 秒保留一次原始运行数据。动态采样用于判断线程、连接、FD、GC、CPU 节流、OOM、监听队列和资源压力是否在业务窗口内真正出现，不会产生压测流量。
 
-- 进程 FD 峰值是否接近 `LimitNOFILE`
-- `ListenOverflows` / `ListenDrops` 是否增长
-- cgroup CPU 节流、OOM 与 CPU/内存/I/O PSI 是否增长
-- TCP 重传与 conntrack 容量是否异常
-- `jstat` 可用时，GC 时间和 Full GC 是否在窗口内增长
-- 已提供 Status XML 时，线程池是否持续接近饱和
+如果不指定 `--output`，会在当前目录创建带时间戳的 `.tar.gz` 包。已有目标永不覆盖。
 
-短时间没有观察到峰值时，报告只会写“本次窗口未观察到”，不会写成“系统永远没有该问题”。
+### 2. 安全传输后离线分析
 
-### 已存在的 Tomcat Manager Status XML（可选）
+```bash
+python3 tomcat_analyze.py \
+  --input ./tomcat-facts-app1.tar.gz \
+  --format text \
+  --output ./tomcat-diagnosis-app1.txt
+```
 
-工具不会启用 Manager。只有环境已经安全启用 Status XML 时，才可显式传入：
+JSON 报告：
+
+```bash
+python3 tomcat_analyze.py \
+  --input ./tomcat-facts-app1.tar.gz \
+  --format json \
+  --output ./tomcat-diagnosis-app1.json
+```
+
+分析阶段不需要连接原服务器。报告按 `0600` 创建且不覆盖已有文件；归档会经过路径穿越、链接、特殊文件、重复成员、成员数和展开大小检查。
+
+### 目录模式
+
+调试时可以直接输出原始目录：
+
+```bash
+./tomcat_collect.sh \
+  --catalina-home /opt/tomcat \
+  --catalina-base /srv/tomcat/app1 \
+  --pid 12345 \
+  --output-dir ./tomcat-facts-app1
+
+python3 tomcat_analyze.py \
+  --input ./tomcat-facts-app1 \
+  --format text \
+  --output ./tomcat-diagnosis-app1.txt
+```
+
+原始目录及归档根目录的 schema 均为 `tomcat-facts-v1`。目录模式同样不会覆盖已有路径。
+
+## 三个组件的区别
+
+| 组件 | 职责 | 服务器是否需要 Python | 推荐程度 |
+|---|---|---:|---|
+| `tomcat_collect.sh` | 只采集目标实例的原始事实，不解析、不计算建议 | 否 | 新流程的服务器入口 |
+| `tomcat_analyze.py` + `tomcat_diag/` | 校验采集包，解析并联动 OS/JVM/Tomcat，输出脱敏建议 | 是，离线机器运行 | 新流程的分析入口 |
+| `tomcat_diagnose.sh` | 保留的旧式单机一体化诊断入口，采集和分析都在服务器完成 | 是 | 仅兼容既有使用方式，文件保持不变 |
+
+旧的优化名称包装脚本已经删除。项目只诊断和建议，不执行“自动优化”。
+
+## 依赖和兼容性
+
+采集端必需：
+
+- Linux、Bash 4+、`/proc`、常用 coreutils；归档模式需要 `tar`。
+- 不需要 Python。
+- 支持 cgroup v1 和 v2，并按同一层级配对读取 `pids.current/pids.max`。
+
+分析端必需：
+
+- Python 3.8+，仅使用标准库。
+
+可选采集能力：
+
+- `timeout`：为外部探针设置超时。
+- 目标 JDK 的 `jcmd`、`jstat`：补充 JVM 属性和 GC 运行数据。
+- `ss`：补充属于目标 PID 的连接原始行。
+- `curl`：仅在显式提供现有 Tomcat Manager Status URL 时使用。
+
+可选命令缺失不会阻止基础包生成；`capabilities_missing.txt` 会记录缺口，分析器把证据不足的项目标为 `UNKNOWN`，不会把“没采到”当成零。
+
+CentOS 7 自带 Bash 4 和 cgroup v1，采集路径已由 cgroup v1 fixture 覆盖；当前没有可用的真实 CentOS 7 主机，因此不声称完成了该系统的实机验证。RHEL/Rocky 8、9 与 cgroup v2 路径也受支持。
+
+解析测试矩阵覆盖 Tomcat 8.0、8.5、9.0、10.1 和 11.0，包括 NIO/NIO2、共享或自定义 Executor、占位符和不规则多行 XML。Tomcat 8.0/8.5 已停止维护；可解析不等于建议继续在生产使用。
+
+## 目标实例识别
+
+如果服务器有多个 Tomcat，建议同时提供 `--catalina-home`、`--catalina-base` 和 `--pid`。采集器会核对进程命令行中的 Bootstrap、实例路径和进程启动时间；无法唯一匹配、PID 消失或 PID 被复用时不会改采其他 Java 进程。
+
+采样期间 PID 消失或复用时，工具仍发布带 `incomplete=1` 的部分包并返回退出码 3。离线分析会保留已采到的证据，其余项目为 `UNKNOWN`。
+
+## 可选 Manager Status
+
+工具不会启用 Manager。仅当环境已经安全提供 Status XML 时使用：
 
 ```bash
 chmod 600 /secure/path/manager-password
-./tomcat_diagnose.sh \
+./tomcat_collect.sh \
   --catalina-home /opt/tomcat \
   --catalina-base /srv/tomcat/app1 \
   --pid 12345 \
@@ -89,90 +118,47 @@ chmod 600 /secure/path/manager-password
   --status-url 'http://127.0.0.1:8080/manager/status?XML=true' \
   --status-user monitor \
   --status-password-file /secure/path/manager-password \
-  --output ./tomcat-diagnosis-60s.txt
+  --output ./tomcat-facts-app1.tar.gz
 ```
 
-密码不能放进 URL 或命令行参数。密码文件在 POSIX 系统上必须只允许当前用户访问；HTTP 请求和 XML 响应均有超时及大小限制。无法访问 Status 时，基础报告继续生成，线程池结论会变为 `UNKNOWN`。
+密码不能写入 URL 或命令行。密码文件必须是当前用户可安全读取的普通文件；凭据通过临时 `0600` curl 配置传入，不进入 argv、stdout、manifest 或采集包。非回环地址必须使用 HTTPS，重定向被禁止，响应有超时和 2 MiB 大小限制。
 
-### JSON 输出
+## 安全边界
 
-```bash
-./tomcat_diagnose.sh \
-  --catalina-home /opt/tomcat \
-  --catalina-base /srv/tomcat/app1 \
-  --format json \
-  --output ./tomcat-diagnosis.json
-```
+- 收集器只读 Tomcat、`/proc`、`/sys`、`/etc` 和选定的诊断命令输出，不写入这些源位置。
+- 原始目录权限为 `0700`，其中普通文件为 `0600`；报告和归档为 `0600`。
+- 原始包可能仍含秘密。使用受控的 SSH/SCP、SFTP 或同等安全通道传输，不要上传到工单、聊天群或公共仓库。
+- 分析完成并确认不再需要后，按组织的数据销毁策略删除原始包及临时副本。
+- 报告会脱敏已知秘密模式并避免回显无效性能属性的原值，但仍应在对外分享前复核。
+- 正常成功返回 0；参数/目标/输出错误返回 2；采样中断但部分包已发布返回 3；信号中断返回 130。
 
-文本和 JSON 使用同一组规则与字段。已有目标文件不会被覆盖，最终报告权限为 `0600`，临时目录权限为 `0700` 并在退出时清理。
+## 诊断逻辑
 
-## 第一版检查范围
+报告把结论分成 `CONFIRMED`、`SUSPECTED`、`OK` 和 `UNKNOWN`，并给出证据、影响、建议及复测指标。它不会只看到某个默认值就建议扩大。
 
-### Tomcat
+联动范围包括：
 
-- `CATALINA_HOME` / `CATALINA_BASE` / PID 是否属于同一实例
-- 多行 `server.xml`、多个 Connector 和共享 Executor
-- `${name}`、`${name:-default}` 和组合占位符；仅从目标 JVM 系统属性中提取配置实际引用的性能键，未解析值保持 `UNKNOWN`
-- NIO、NIO2、APR、BIO、自定义协议、Connector `useVirtualThreads`、`StandardVirtualThreadExecutor`，以及 Tomcat 8/8.5/9 `HTTP/1.1` 运行时自动选择的不确定性
-- `maxConnections`、`acceptCount`、超时、keep-alive、有效 `maxThreads` / `minSpareThreads` 与值来源
-- 有 Status 数据时的线程池 P95、连续饱和、请求/error/processingTime 增量
+- Tomcat Connector/Executor 的有效 `maxThreads`、`maxConnections`、`acceptCount`、超时与 keep-alive。
+- Connector 容量、进程 FD、`LimitNOFILE`、线程数、`RLIMIT_NPROC` 与 cgroup pids 限额。
+- `acceptCount`、`somaxconn`、SYN backlog、监听溢出、TCP 重传和 conntrack。
+- cgroup 有效 CPU/内存、CPU throttling、memory events、OOM、Swap、major fault 与 CPU/内存/I/O PSI。
+- JVM 堆、RSS、直接内存、线程栈、GC 时间和 Full GC 增量。
+- 可选 Status XML 中线程池占用、请求/error/processingTime 增量。
 
-NIO 是 10.1/11 的默认实现；NIO2 并不天然更快。工具不会仅凭协议名称建议切换。若要比较，必须在相同 Tomcat、JDK、配置和代表性业务负载下做 A/B，并同时比较吞吐、P95/P99、CPU、GC 和错误率。
-
-### JVM
-
-- `Xms`、`Xmx`、线程栈、直接内存和 GC 类型的允许列表信息
-- cgroup 有效内存而非单纯宿主机物理内存
-- RSS、堆使用、OOM、GC 时间和 Full GC 增量
-- JVM 诊断命令缺失或权限不足时明确降级
-
-### OS 与内核
-
-- 进程 `LimitNOFILE`、FD 实测峰值和 Connector 连接容量
-- Tomcat 线程池、JVM `Threads`、`RLIMIT_NPROC` 与 cgroup `pids.current/pids.max/pids.events` 的容量链
-- `acceptCount` 与 `net.core.somaxconn` 的静态冲突及监听溢出证据
-- `net.ipv4.tcp_max_syn_backlog`、TCP 重传和 conntrack 使用率
-- cgroup v1/v2 CPU、内存和 pids 祖先限额；`pids.current/max` 按同一层级成对采样，v2 本地与层级 `pids.events` 分开归因，另采 CPU throttling、memory events
-- CPU、内存和 I/O PSI；进程 I/O、Swap 与 major fault
-
-工具不会默认推荐 `somaxconn=65535`、`fs.file-max=2097152`、`vm.swappiness=0`、固定堆百分比或“CPU 核数 × 固定倍数”。阈值和公式会显示在报告证据中，并用于提示验证，而不是自动修改。
-
-## 数据安全
-
-- 不复制完整 `setenv.sh`、完整进程命令行、环境变量、Tomcat 日志或应用配置。
-- JVM 参数只保留性能相关允许列表；仅收集被性能字段引用且符合该字段类型的 JVM 属性，解析错误不回显原值。
-- `password`、`secret`、`token`、URL userinfo、Authorization 和常见 JDBC 凭据会被脱敏。
-- 配置文件只在本机内存中解析；最终报告不包含 `server.xml` 原文。
-- 任何正常路径都不写入 Tomcat、JVM、cgroup 或 `/proc/sys`。
+NIO 是现代 Tomcat 的常见默认实现；NIO2 并不天然更快。工具不会仅凭协议名称建议切换，应在相同 JDK、Tomcat、配置和代表性业务负载下做 A/B，对比吞吐、P95/P99、CPU、GC 与错误率。
 
 ## 测试
 
 ```bash
-bash -n tomcat_diagnose.sh tomcat_optimize.sh
-shellcheck -S warning tomcat_diagnose.sh tomcat_optimize.sh
+bash -n tomcat_collect.sh tomcat_diagnose.sh tests/integration/*.sh
+shellcheck -S warning tomcat_collect.sh tomcat_diagnose.sh tests/integration/*.sh
 python3 -m unittest discover -s tests -v
+bash tests/integration/collect.sh
+bash tests/integration/end_to_end.sh
 bash tests/integration/run.sh
 ```
 
-`tests/integration/real_tomcat_matrix.sh JDK_HOME DOWNLOAD_DIR` 是可选的真实实例测试入口。它需要本地已有且已校验的 Apache Tomcat 归档，串行启动 8.0.53、8.5.100、9.0.120、10.1.57 和 11.0.24，不会由 CI 下载外部文件。
-
-测试 fixture 覆盖多行/不规则 XML、属性占位符、标准/虚拟/自定义 Executor、Connector 虚拟线程、五个 Tomcat 版本、NIO/NIO2、cgroup v1/v2 祖先 pids、Manager Status 空字段、多实例拒绝、路径空格、动态采样、进程中途退出、JDK 17 `jstat` 列布局、无 Python 降级、报告权限、目标不覆盖和模拟秘密脱敏。
-
-## 官方依据
-
-- [Tomcat 9 CATALINA_HOME / CATALINA_BASE](https://tomcat.apache.org/tomcat-9.0-doc/introduction.html)
-- [Tomcat 10.1 HTTP Connector](https://tomcat.apache.org/tomcat-10.1-doc/config/http.html)
-- [Tomcat 8.5 HTTP Connector](https://tomcat.apache.org/tomcat-8.5-doc/config/http.html)
-- [Tomcat 9 HTTP Connector](https://tomcat.apache.org/tomcat-9.0-doc/config/http.html)
-- [Tomcat Monitoring and JMX](https://tomcat.apache.org/tomcat-10.1-doc/monitoring.html)
-- [Tomcat 10.1 Migration Guide](https://tomcat.apache.org/migration-10.1.html)
-- [Linux IP sysctl](https://docs.kernel.org/networking/ip-sysctl.html)
-- [Linux fs sysctl](https://docs.kernel.org/admin-guide/sysctl/fs.html)
-- [Linux PSI](https://docs.kernel.org/accounting/psi.html)
-- [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
-- [Oracle `jcmd`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html)
-
-Tomcat 8.5 已停止维护。工具可尽力解析其配置，但这不表示该版本仍受官方支持。
+`tests/integration/real_tomcat_matrix.sh JDK_HOME DOWNLOAD_DIR` 可使用本地已有且已校验的 Tomcat 归档串行启动真实实例；脚本本身不会下载外部文件。
 
 ## License
 

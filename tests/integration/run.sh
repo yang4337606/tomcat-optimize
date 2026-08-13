@@ -493,14 +493,6 @@ test_cgroup_v1_combined_cpu_controller_is_collected() {
     assert_contains '95/100' "$report"
 }
 
-test_legacy_entrypoint_forwards_to_read_only_cli() {
-    printf 'running legacy entrypoint test\n'
-    "$REPO_ROOT/tomcat_optimize.sh" --help > "$TEST_ROOT/legacy.out" 2>&1
-    assert_contains 'READ-ONLY' "$TEST_ROOT/legacy.out"
-    assert_contains '--sample' "$TEST_ROOT/legacy.out"
-    assert_contains 'compatibility' "$TEST_ROOT/legacy.out"
-}
-
 if [[ "${TOMCAT_DIAG_TEST_CASE:-all}" == all ]]; then
     test_help_and_validation
     test_static_report_is_private_read_only_and_secret_free
@@ -517,11 +509,8 @@ if [[ "${TOMCAT_DIAG_TEST_CASE:-all}" == all ]]; then
     test_cgroup_v2_ancestor_events_do_not_confirm_tomcat_pressure
     test_cgroup_v2_unattributed_leaf_event_is_only_suspected
     test_cgroup_v1_combined_cpu_controller_is_collected
-    test_legacy_entrypoint_forwards_to_read_only_cli
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == jvm ]]; then
     test_jvm_probes_handle_modern_jstat_columns_without_leaking_flags
-elif [[ "$TOMCAT_DIAG_TEST_CASE" == legacy ]]; then
-    test_legacy_entrypoint_forwards_to_read_only_cli
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == pid-reuse ]]; then
     test_pid_reuse_during_sampling_is_detected
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == cgroup-v1 ]]; then

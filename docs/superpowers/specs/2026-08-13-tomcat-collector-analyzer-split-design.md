@@ -278,13 +278,13 @@ samples/
 
 ### 10.1 冻结 `tomcat_diagnose.sh`
 
-该文件继续作为旧版一体化入口保留，不转发到新采集器，也不改帮助、参数或内部流程。本设计开始时的 SHA-256 为：
+该文件继续作为旧版一体化入口保留，不转发到新采集器，也不改帮助、参数或内部流程。Git 中规范化 LF 内容的 SHA-256 为：
 
 ```text
-3506b4c77ded354ad0716c4cff471603ff9e83365c9a1fb6e26ed21849a7f7cf
+0e8a31f2369e5af5cb5bed120a4d440b7cbdbac86dfdcfbf32c70732590e4b03
 ```
 
-实施结束必须再次校验该哈希。为保持它可运行，`tomcat_analyze.py` 的旧辅助接口不能删除。
+Windows `core.autocrlf` 工作副本的等价 CRLF 字节哈希为 `3506b4c77ded354ad0716c4cff471603ff9e83365c9a1fb6e26ed21849a7f7cf`。实施结束必须先规范行尾再校验 LF 哈希，确保脚本内容没有变化且门禁跨平台一致。为保持它可运行，`tomcat_analyze.py` 的旧辅助接口不能删除。
 
 ### 10.2 删除 `tomcat_optimize.sh`
 
@@ -371,4 +371,3 @@ README 首先介绍新的两阶段流程：
 - `tomcat_optimize.sh` 已删除。
 - `tomcat_diagnose.sh` SHA-256 保持不变且原有集成测试继续通过。
 - README 清楚说明新的采集、传输、分析和敏感数据处理方式。
-

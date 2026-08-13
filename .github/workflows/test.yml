@@ -18,10 +18,13 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install --yes shellcheck
       - name: Bash syntax
-        run: bash -n tomcat_diagnose.sh tomcat_optimize.sh tests/integration/run.sh tests/integration/real_tomcat_matrix.sh
+        run: bash -n tomcat_collect.sh tomcat_diagnose.sh tests/integration/collect.sh tests/integration/end_to_end.sh tests/integration/run.sh tests/integration/real_tomcat_matrix.sh
       - name: ShellCheck
-        run: shellcheck -S warning tomcat_diagnose.sh tomcat_optimize.sh tests/integration/run.sh tests/integration/real_tomcat_matrix.sh
+        run: shellcheck -S warning tomcat_collect.sh tomcat_diagnose.sh tests/integration/collect.sh tests/integration/end_to_end.sh tests/integration/run.sh tests/integration/real_tomcat_matrix.sh
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Integration tests
-        run: bash tests/integration/run.sh
+        run: |
+          bash tests/integration/collect.sh
+          bash tests/integration/end_to_end.sh
+          bash tests/integration/run.sh

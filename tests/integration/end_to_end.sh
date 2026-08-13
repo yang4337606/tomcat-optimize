@@ -9,7 +9,7 @@ export TOMCAT_COLLECT_TEST_LIBRARY=1
 source "$REPO_ROOT/tests/integration/collect.sh"
 unset TOMCAT_COLLECT_TEST_LIBRARY
 
-EXPECTED_DIAGNOSE_SHA256=3506b4c77ded354ad0716c4cff471603ff9e83365c9a1fb6e26ed21849a7f7cf
+EXPECTED_DIAGNOSE_SHA256=0e8a31f2369e5af5cb5bed120a4d440b7cbdbac86dfdcfbf32c70732590e4b03
 
 assert_report_secret_free() {
     local report=$1 secret
@@ -83,19 +83,41 @@ test_directory_and_archive_are_offline_equivalent() {
 
 test_frozen_legacy_script_hash() {
     local actual
-    actual=$(sha256sum "$REPO_ROOT/tomcat_diagnose.sh" | awk '{print $1}')
+    actual=$(sed 's/\r$//' "$REPO_ROOT/tomcat_diagnose.sh" | sha256sum | awk '{print $1}')
     [[ "$actual" == "$EXPECTED_DIAGNOSE_SHA256" ]] || \
         fail "tomcat_diagnose.sh hash changed: $actual"
+}
+
+test_current_entrypoints_and_removed_compatibility_wrapper() {
+    local collect_help="$TEST_ROOT/collect-help.out"
+    local analyze_help="$TEST_ROOT/analyze-help.out"
+    local readme="$REPO_ROOT/README.md"
+
+    [[ ! -e "$REPO_ROOT/tomcat_optimize.sh" ]] || \
+        fail 'obsolete tomcat_optimize.sh compatibility wrapper still exists'
+    "$REPO_ROOT/tomcat_collect.sh" --help > "$collect_help"
+    "$PYTHON" "$REPO_ROOT/tomcat_analyze.py" --help > "$analyze_help"
+    assert_contains '--output-dir' "$collect_help"
+    assert_contains '--sample' "$collect_help"
+    assert_contains '--input' "$analyze_help"
+    assert_contains '--format' "$analyze_help"
+    assert_contains 'tomcat_collect.sh' "$readme"
+    assert_contains 'tomcat_analyze.py' "$readme"
+    assert_contains '--output-dir' "$readme"
+    assert_contains '--input ./tomcat-facts-app1.tar.gz' "$readme"
+    assert_contains '原始采集包可能包含' "$readme"
+    assert_contains '保留的旧式单机一体化诊断入口' "$readme"
+    assert_not_contains 'tomcat_optimize.sh' "$readme"
 }
 
 case "${1:-all}" in
     roundtrip|all)
         test_directory_and_archive_are_offline_equivalent
         test_frozen_legacy_script_hash
+        test_current_entrypoints_and_removed_compatibility_wrapper
         ;;
     documentation)
-        printf 'documentation assertions are not implemented yet\n' >&2
-        exit 2
+        test_current_entrypoints_and_removed_compatibility_wrapper
         ;;
     *) fail "unknown end-to-end group: $1" ;;
 esac
