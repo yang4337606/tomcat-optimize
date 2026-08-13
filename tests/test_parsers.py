@@ -5,6 +5,7 @@ import zipfile
 
 from tomcat_diag.parsers import (
     detect_tomcat_version,
+    detect_tomcat_version_from_jar,
     filter_referenced_system_properties,
     parse_server_xml,
     parse_size,
@@ -386,6 +387,26 @@ class ParserTests(unittest.TestCase):
             version = detect_tomcat_version(catalina_home)
 
         self.assertEqual(version, "8.5.100")
+
+    def test_tomcat_version_is_read_directly_from_a_bundled_jar(self):
+        with TemporaryDirectory() as directory:
+            jar = Path(directory) / "catalina.jar"
+            with zipfile.ZipFile(jar, "w") as archive:
+                archive.writestr(
+                    "org/apache/catalina/util/ServerInfo.properties",
+                    "server.info=Apache Tomcat/9.0.119\nserver.number=9.0.120.0\n",
+                )
+
+            version = detect_tomcat_version_from_jar(jar)
+
+        self.assertEqual(version, "9.0.120")
+
+    def test_bundled_version_reader_returns_none_for_invalid_jar(self):
+        with TemporaryDirectory() as directory:
+            jar = Path(directory) / "catalina.jar"
+            jar.write_text("not a zip", encoding="utf-8")
+
+            self.assertIsNone(detect_tomcat_version_from_jar(jar))
 
     def test_compound_property_expression_resolves_when_every_value_is_known(self):
         with TemporaryDirectory() as directory:

@@ -98,10 +98,10 @@ _SENSITIVE_PROPERTY_NAME_RE = re.compile(
 )
 
 
-def detect_tomcat_version(catalina_home: Path) -> Optional[str]:
-    """Read Tomcat's own version resource without executing Java or Tomcat."""
+def detect_tomcat_version_from_jar(jar_path: Path) -> Optional[str]:
+    """Read Tomcat's version resource directly from one catalina.jar."""
 
-    jar_path = Path(catalina_home) / "lib" / "catalina.jar"
+    jar_path = Path(jar_path)
     try:
         with zipfile.ZipFile(jar_path) as archive:
             payload = archive.read(
@@ -117,6 +117,14 @@ def detect_tomcat_version(catalina_home: Path) -> Optional[str]:
         if version:
             return ".".join(part for part in version.groups() if part is not None)
     return None
+
+
+def detect_tomcat_version(catalina_home: Path) -> Optional[str]:
+    """Read Tomcat's version without executing Java or Tomcat."""
+
+    return detect_tomcat_version_from_jar(
+        Path(catalina_home) / "lib" / "catalina.jar"
+    )
 
 
 def _version_line(version: Optional[str]) -> Optional[Tuple[int, int]]:
