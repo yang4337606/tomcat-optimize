@@ -10,9 +10,10 @@ import sys
 import tempfile
 
 from tomcat_diag.input import load_snapshot
+from tomcat_diag.parsers import filter_referenced_system_properties
 from tomcat_diag.report import render_json, render_text
 from tomcat_diag.rules import evaluate
-from tomcat_diag.status import fetch_status_xml, format_status_tsv
+from tomcat_diag.status import fetch_status_xml, format_status_lines, format_status_tsv
 
 
 def configure_stdout_utf8() -> None:
@@ -35,8 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--catalina-base", type=Path)
     parser.add_argument("--fetch-status-url")
+    parser.add_argument("--status-lines", action="store_true")
     parser.add_argument("--status-user")
     parser.add_argument("--status-password-file", type=Path)
+    parser.add_argument("--filter-system-properties", action="store_true")
+    parser.add_argument("--server-xml", type=Path)
     return parser
 
 
@@ -72,6 +76,26 @@ def write_new_file(path: Path, content: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     configure_stdout_utf8()
     args = build_parser().parse_args(argv)
+    if args.filter_system_properties:
+        if args.server_xml is None or not args.server_xml.is_file():
+            print("error: --server-xml is required and must exist", file=sys.stderr)
+            return 2
+        try:
+            payload = sys.stdin.read(4 * 1024 * 1024 + 1)
+            if len(payload) > 4 * 1024 * 1024:
+                raise ValueError("system properties input exceeds size limit")
+            filtered = filter_referenced_system_properties(
+                args.server_xml, payload
+            )
+        except Exception as exc:
+            print(
+                f"error: system properties could not be filtered: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            return 2
+        for key in sorted(filtered):
+            print(f"{key}\t{filtered[key]}")
+        return 0
     if args.fetch_status_url:
         try:
             sample = fetch_status_xml(
@@ -82,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"error: status metrics unavailable: {type(exc).__name__}", file=sys.stderr)
             return 2
-        print(format_status_tsv(sample))
+        print(format_status_lines(sample) if args.status_lines else format_status_tsv(sample))
         return 0
     if args.input_dir is None or args.output is None:
         print("error: --input-dir and --output are required for report mode", file=sys.stderr)

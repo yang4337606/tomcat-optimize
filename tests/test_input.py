@@ -164,6 +164,76 @@ class InputTests(unittest.TestCase):
         self.assertEqual(snapshot.error_count_delta, 5)
         self.assertEqual(snapshot.processing_time_ms_delta, 30000)
 
+    def test_runtime_connector_name_is_kept_for_old_tomcat_protocol_resolution(self):
+        with TemporaryDirectory() as directory:
+            self.write(
+                directory,
+                "samples.tsv",
+                "epoch\tconnector_name\tthread_busy\tthread_max\n"
+                "100\thttp-nio-8080\t10\t200\n"
+                "105\thttp-nio-8080\t12\t200\n",
+            )
+
+            snapshot = load_snapshot(Path(directory))
+
+        self.assertEqual(snapshot.runtime_connector_names, ["http-nio-8080"])
+
+    def test_process_and_cgroup_thread_limits_are_normalized(self):
+        with TemporaryDirectory() as directory:
+            self.write(
+                directory,
+                "limits.txt",
+                "Max processes             4096                 8192                 processes\n",
+            )
+            self.write(directory, "cgroup.pids.limits.tsv", "max\n512\n1024\n")
+            self.write(
+                directory,
+                "samples.tsv",
+                "epoch\tprocess_threads\tcgroup_pids_current\tcgroup_pids_constrained_current\tcgroup_pids_constrained_limit\n"
+                "100\t180\t220\t450\t500\n"
+                "105\t230\t275\t950\t1000\n",
+            )
+
+            snapshot = load_snapshot(Path(directory))
+
+        self.assertEqual(snapshot.process_thread_peak, 230)
+        self.assertEqual(snapshot.process_limit_soft, 4096)
+        self.assertEqual(snapshot.process_limit_hard, 8192)
+        self.assertEqual(snapshot.cgroup_pids_limit, 512)
+        self.assertEqual(snapshot.cgroup_pids_peak, 275)
+        self.assertEqual(snapshot.cgroup_pids_constrained_current, 950)
+        self.assertEqual(snapshot.cgroup_pids_constrained_limit, 1000)
+        self.assertEqual(snapshot.cgroup_pids_utilization_peak, 0.95)
+
+    def test_local_and_hierarchical_pids_events_are_kept_separate(self):
+        with TemporaryDirectory() as directory:
+            self.write(
+                directory,
+                "samples.tsv",
+                "epoch\tcgroup_pids_local_events_max\t"
+                "cgroup_pids_hierarchical_events_max\n"
+                "100\t3\t10\n"
+                "105\t5\t14\n",
+            )
+
+            snapshot = load_snapshot(Path(directory))
+
+        self.assertEqual(snapshot.cgroup_pids_events_delta, 2)
+        self.assertEqual(snapshot.cgroup_pids_hierarchical_events_delta, 4)
+
+    def test_legacy_aggregated_pids_events_are_never_treated_as_local(self):
+        with TemporaryDirectory() as directory:
+            self.write(
+                directory,
+                "samples.tsv",
+                "epoch\tcgroup_pids_events_total\n100\t7\n105\t9\n",
+            )
+
+            snapshot = load_snapshot(Path(directory))
+
+        self.assertIsNone(snapshot.cgroup_pids_events_delta)
+        self.assertEqual(snapshot.cgroup_pids_hierarchical_events_delta, 2)
+
     def test_jcmd_heap_info_supplies_heap_usage_when_status_is_unavailable(self):
         with TemporaryDirectory() as directory:
             self.write(directory, "metadata.tsv", "host_cpu_count\t4\n")

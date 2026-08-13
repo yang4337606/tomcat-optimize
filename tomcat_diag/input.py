@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 from .model import Snapshot
-from .parsers import parse_server_xml, parse_size
+from .parsers import detect_tomcat_version, parse_server_xml, parse_size
 
 
 def _read_text(path: Path) -> Optional[str]:
@@ -32,7 +32,7 @@ def _read_tsv_map(path: Path) -> Dict[str, str]:
 
 
 def _as_int(value: Optional[str]) -> Optional[int]:
-    if value is None or value.strip() in {"", "-", "unknown", "max"}:
+    if value is None or value.strip() in {"", "-", "unknown", "max", "unlimited"}:
         return None
     try:
         return int(float(value.strip()))
@@ -77,6 +77,21 @@ def _float_values(rows: Iterable[Dict[str, str]], key: str) -> List[float]:
     return result
 
 
+def _max_paired_ratio(
+    rows: Iterable[Dict[str, str]], current_key: str, limit_key: str
+) -> tuple[Optional[int], Optional[int], Optional[float]]:
+    best: tuple[Optional[int], Optional[int], Optional[float]] = (None, None, None)
+    for row in rows:
+        current = _as_int(row.get(current_key))
+        limit = _as_int(row.get(limit_key))
+        if current is None or limit is None or limit <= 0:
+            continue
+        ratio = current / limit
+        if best[2] is None or ratio > best[2]:
+            best = current, limit, ratio
+    return best
+
+
 def _load_samples(path: Path) -> List[Dict[str, str]]:
     text = _read_text(path)
     if not text:
@@ -84,15 +99,39 @@ def _load_samples(path: Path) -> List[Dict[str, str]]:
     return list(csv.DictReader(text.splitlines(), delimiter="\t"))
 
 
-def _parse_limits(text: Optional[str]) -> tuple[Optional[int], Optional[int]]:
+def _parse_limit_pair(
+    text: Optional[str], label: str
+) -> tuple[Optional[int], Optional[int]]:
     if not text:
         return None, None
     match = re.search(
-        r"^Max open files\s+(\S+)\s+(\S+)", text, flags=re.MULTILINE
+        rf"^{re.escape(label)}\s+(\S+)\s+(\S+)", text, flags=re.MULTILINE
     )
     if not match:
         return None, None
     return _as_int(match.group(1)), _as_int(match.group(2))
+
+
+def _parse_limits(text: Optional[str]) -> tuple[Optional[int], Optional[int]]:
+    return _parse_limit_pair(text, "Max open files")
+
+
+def _parse_nested_count_limit(text: Optional[str]) -> Optional[int]:
+    limits = [
+        value
+        for value in (_as_int(line) for line in (text or "").splitlines())
+        if value is not None and value >= 0
+    ]
+    return min(limits) if limits else None
+
+
+def _string_values(rows: Iterable[Dict[str, str]], key: str) -> List[str]:
+    values: List[str] = []
+    for row in rows:
+        value = (row.get(key) or "").strip()
+        if value and value not in values:
+            values.append(value)
+    return values
 
 
 def _parse_cpu_limit(text: Optional[str], host_cpu_count: Optional[float]) -> Optional[float]:
@@ -292,9 +331,32 @@ def load_snapshot(input_dir: Path, catalina_base: Optional[Path] = None) -> Snap
         if memory_max_text is None:
             memory_max_text = _read_text(input_dir / "cgroup.memory.limit_in_bytes")
         effective_memory = _parse_memory_limit(memory_max_text, host_memory)
-    fd_soft, fd_hard = _parse_limits(_read_text(input_dir / "limits.txt"))
+    limits_text = _read_text(input_dir / "limits.txt")
+    fd_soft, fd_hard = _parse_limits(limits_text)
+    process_soft, process_hard = _parse_limit_pair(limits_text, "Max processes")
     jvm = _parse_jvm_flags(_read_text(input_dir / "jvm_flags.txt"))
     jcmd_heap_used = _parse_jcmd_heap_used(_read_text(input_dir / "jcmd.heap_info.txt"))
+    (
+        constrained_pids_current,
+        constrained_pids_limit,
+        constrained_pids_ratio,
+    ) = _max_paired_ratio(
+        rows,
+        "cgroup_pids_constrained_current",
+        "cgroup_pids_constrained_limit",
+    )
+    local_pids_events_delta = _delta(rows, "cgroup_pids_local_events_max")
+    hierarchical_pids_events_delta = _delta(
+        rows, "cgroup_pids_hierarchical_events_max"
+    )
+    # Older collectors aggregated ancestor counters. Preserve their data only
+    # as unattributed hierarchical evidence; it must never confirm a local
+    # Tomcat-cgroup failure.
+    if hierarchical_pids_events_delta is None:
+        if any("cgroup_pids_events_total" in row for row in rows):
+            hierarchical_pids_events_delta = _delta(rows, "cgroup_pids_events_total")
+        elif any("cgroup_pids_events_max" in row for row in rows):
+            hierarchical_pids_events_delta = _delta(rows, "cgroup_pids_events_max")
 
     duration = _as_float(metadata.get("sample_duration_seconds"))
     epochs = _float_values(rows, "epoch")
@@ -313,9 +375,22 @@ def load_snapshot(input_dir: Path, catalina_base: Optional[Path] = None) -> Snap
         tcp_max_syn_backlog=_as_int(sysctl.get("net.ipv4.tcp_max_syn_backlog")),
         connector_max_connections=_as_int(metadata.get("max_connections")),
         connector_max_threads=_as_int(metadata.get("max_threads")),
+        process_thread_peak=max(_values(rows, "process_threads"), default=None),
+        process_limit_soft=process_soft,
+        process_limit_hard=process_hard,
+        cgroup_pids_peak=max(_values(rows, "cgroup_pids_current"), default=None),
+        cgroup_pids_limit=_parse_nested_count_limit(
+            _read_text(input_dir / "cgroup.pids.limits.tsv")
+        ),
+        cgroup_pids_constrained_current=constrained_pids_current,
+        cgroup_pids_constrained_limit=constrained_pids_limit,
+        cgroup_pids_utilization_peak=constrained_pids_ratio,
+        cgroup_pids_events_delta=local_pids_events_delta,
+        cgroup_pids_hierarchical_events_delta=hierarchical_pids_events_delta,
         active_connections_peak=max(_values(rows, "active_connections"), default=None),
         thread_busy_samples=_values(rows, "thread_busy"),
         thread_max_samples=_values(rows, "thread_max"),
+        runtime_connector_names=_string_values(rows, "connector_name"),
         request_count_delta=_delta(rows, "request_count"),
         error_count_delta=_delta(rows, "error_count"),
         processing_time_ms_delta=_delta(rows, "processing_time_ms"),
@@ -358,7 +433,18 @@ def load_snapshot(input_dir: Path, catalina_base: Optional[Path] = None) -> Snap
         server_xml = Path(catalina_base) / "conf" / "server.xml"
     if server_xml.is_file():
         try:
-            snapshot.tomcat = parse_server_xml(server_xml)
+            tomcat_version = metadata.get("tomcat_version")
+            if not tomcat_version and metadata.get("catalina_home"):
+                tomcat_version = detect_tomcat_version(
+                    Path(metadata["catalina_home"])
+                )
+            if tomcat_version:
+                metadata["tomcat_version"] = tomcat_version
+            snapshot.tomcat = parse_server_xml(
+                server_xml,
+                tomcat_version=tomcat_version,
+                properties=_read_tsv_map(input_dir / "jvm_properties.tsv"),
+            )
             connectors = snapshot.tomcat.connectors
             if connectors:
                 snapshot.connector_max_threads = max(

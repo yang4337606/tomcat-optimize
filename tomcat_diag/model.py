@@ -11,8 +11,12 @@ class Executor:
     """A Tomcat Executor definition."""
 
     name: str
+    implementation: str = "org.apache.catalina.core.StandardThreadExecutor"
     max_threads: Optional[int] = None
+    max_threads_source: str = "absent"
     min_spare_threads: Optional[int] = None
+    min_spare_threads_source: str = "absent"
+    uses_virtual_threads: Optional[bool] = False
 
 
 @dataclass(frozen=True)
@@ -21,14 +25,27 @@ class Connector:
 
     port: Optional[int]
     protocol: str
+    protocol_family: str = "UNKNOWN"
+    protocol_source: str = "absent"
+    protocol_confidence: str = "LOW"
     executor: Optional[str] = None
+    use_virtual_threads: Optional[bool] = False
+    use_virtual_threads_source: str = "tomcat-default"
     max_threads: Optional[int] = None
     effective_max_threads: Optional[int] = None
     max_threads_source: str = "absent"
     min_spare_threads: Optional[int] = None
+    min_spare_threads_source: str = "absent"
     max_connections: Optional[int] = None
+    max_connections_source: str = "absent"
     accept_count: Optional[int] = None
+    accept_count_source: str = "absent"
     connection_timeout_ms: Optional[int] = None
+    connection_timeout_source: str = "absent"
+    keep_alive_timeout_ms: Optional[int] = None
+    keep_alive_timeout_source: str = "absent"
+    max_keep_alive_requests: Optional[int] = None
+    max_keep_alive_requests_source: str = "absent"
 
 
 @dataclass(frozen=True)
@@ -82,8 +99,21 @@ class Snapshot:
     listen_drops_delta: Optional[int] = None
 
     connector_max_threads: Optional[int] = None
+    process_thread_peak: Optional[int] = None
+    process_limit_soft: Optional[int] = None
+    process_limit_hard: Optional[int] = None
+    cgroup_pids_peak: Optional[int] = None
+    cgroup_pids_limit: Optional[int] = None
+    cgroup_pids_constrained_current: Optional[int] = None
+    cgroup_pids_constrained_limit: Optional[int] = None
+    cgroup_pids_utilization_peak: Optional[float] = None
+    # Local-origin failures are safe confirmation evidence. A hierarchical
+    # counter can include descendant workloads and is therefore kept separate.
+    cgroup_pids_events_delta: Optional[int] = None
+    cgroup_pids_hierarchical_events_delta: Optional[int] = None
     thread_busy_samples: List[int] = field(default_factory=list)
     thread_max_samples: List[int] = field(default_factory=list)
+    runtime_connector_names: List[str] = field(default_factory=list)
     request_count_delta: Optional[int] = None
     error_count_delta: Optional[int] = None
     processing_time_ms_delta: Optional[int] = None

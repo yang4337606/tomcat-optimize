@@ -45,6 +45,23 @@ def format_status_tsv(sample: StatusSample) -> str:
     return "\t".join("" if value is None else str(value) for value in values)
 
 
+def format_status_lines(sample: StatusSample) -> str:
+    """Serialize one sample as keyed lines, preserving every empty field."""
+
+    values = (
+        ("connector_name", sample.connector_name),
+        ("thread_busy", sample.thread_busy),
+        ("thread_max", sample.thread_max),
+        ("request_count", sample.request_count),
+        ("error_count", sample.error_count),
+        ("processing_time_ms", sample.processing_time_ms),
+        ("heap_used_bytes", sample.heap_used_bytes),
+    )
+    return "\n".join(
+        f"{key}={'' if value is None else value}" for key, value in values
+    )
+
+
 def _integer(value: Optional[str]) -> Optional[int]:
     if value is None:
         return None

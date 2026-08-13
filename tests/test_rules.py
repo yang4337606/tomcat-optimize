@@ -1,6 +1,9 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from tomcat_diag.model import Snapshot
+from tomcat_diag.model import Connector, Snapshot, TomcatConfig
+from tomcat_diag.input import load_snapshot
 from tomcat_diag.rules import evaluate
 
 
@@ -140,6 +143,136 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(item.status, "UNKNOWN")
         self.assertIn("运行态", item.evidence)
 
+    def test_process_threads_near_cgroup_pids_limit_are_confirmed(self):
+        item = finding_by_id(
+            evaluate(
+                Snapshot(
+                    process_thread_peak=460,
+                    cgroup_pids_peak=475,
+                    cgroup_pids_limit=500,
+                    cgroup_pids_constrained_current=475,
+                    cgroup_pids_constrained_limit=500,
+                    cgroup_pids_utilization_peak=0.95,
+                    process_limit_soft=4096,
+                    connector_max_threads=400,
+                )
+            ),
+            "OS-THREAD-LIMIT-001",
+        )
+
+        self.assertEqual((item.status, item.confidence), ("CONFIRMED", "HIGH"))
+        self.assertIn("475/500", item.evidence)
+        self.assertIn("maxThreads=400", item.evidence)
+
+    def test_ancestor_pids_usage_is_not_paired_with_leaf_current(self):
+        item = finding_by_id(
+            evaluate(
+                Snapshot(
+                    process_thread_peak=40,
+                    cgroup_pids_peak=10,
+                    cgroup_pids_limit=100,
+                    cgroup_pids_constrained_current=95,
+                    cgroup_pids_constrained_limit=100,
+                    cgroup_pids_utilization_peak=0.95,
+                )
+            ),
+            "OS-THREAD-LIMIT-001",
+        )
+
+        self.assertEqual(item.status, "CONFIRMED")
+        self.assertIn("95/100", item.evidence)
+        self.assertNotIn("10/100", item.evidence)
+
+    def test_local_pids_failure_event_confirms_capacity_exhaustion(self):
+        item = finding_by_id(
+            evaluate(
+                Snapshot(
+                    cgroup_pids_constrained_current=20,
+                    cgroup_pids_constrained_limit=100,
+                    cgroup_pids_utilization_peak=0.2,
+                    cgroup_pids_events_delta=1,
+                )
+            ),
+            "OS-THREAD-LIMIT-001",
+        )
+
+        self.assertEqual((item.status, item.confidence), ("CONFIRMED", "HIGH"))
+        self.assertIn("本地 pids.events 增量=1", item.evidence)
+
+    def test_hierarchical_pids_event_without_local_evidence_is_not_confirmed(self):
+        item = finding_by_id(
+            evaluate(
+                Snapshot(
+                    cgroup_pids_constrained_current=20,
+                    cgroup_pids_constrained_limit=100,
+                    cgroup_pids_utilization_peak=0.2,
+                    cgroup_pids_hierarchical_events_delta=1,
+                )
+            ),
+            "OS-THREAD-LIMIT-001",
+        )
+
+        self.assertEqual((item.status, item.confidence), ("SUSPECTED", "MEDIUM"))
+        self.assertIn("不可归因", item.evidence)
+
+    def test_configured_thread_capacity_above_os_limit_is_only_suspected(self):
+        snapshot = Snapshot(
+            process_thread_peak=120,
+            process_limit_soft=300,
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        executor="shared",
+                        effective_max_threads=250,
+                    ),
+                    Connector(
+                        port=8443,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        executor="shared",
+                        effective_max_threads=250,
+                    ),
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "OS-THREAD-LIMIT-001")
+
+        self.assertEqual((item.status, item.confidence), ("SUSPECTED", "MEDIUM"))
+        self.assertIn("线程池理论容量/maxThreads=250", item.evidence)
+        self.assertNotIn("500", item.evidence)
+
+    def test_thread_limit_without_runtime_or_static_capacity_is_unknown(self):
+        item = finding_by_id(
+            evaluate(Snapshot(process_limit_soft=4096)),
+            "OS-THREAD-LIMIT-001",
+        )
+
+        self.assertEqual(item.status, "UNKNOWN")
+
+    def test_thread_stack_reservation_is_linked_to_tomcat_capacity_and_memory(self):
+        snapshot = Snapshot(
+            effective_memory_bytes=2 * GIB,
+            xmx_bytes=1 * GIB,
+            thread_stack_bytes=4 * MIB,
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        effective_max_threads=300,
+                    )
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "JVM-MEM-001")
+
+        self.assertEqual(item.status, "SUSPECTED")
+        self.assertIn("线程栈理论预留", item.evidence)
+        self.assertIn("1.17 GiB", item.evidence)
+
     def test_cgroup_oom_event_confirms_memory_pressure(self):
         item = finding_by_id(
             evaluate(
@@ -255,6 +388,244 @@ class RuleTests(unittest.TestCase):
         )
 
         self.assertEqual((item.status, item.confidence), ("CONFIRMED", "HIGH"))
+
+    def test_connector_rule_observes_nio2_without_recommending_a_protocol_switch(self):
+        snapshot = Snapshot(
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8443,
+                        protocol="org.apache.coyote.http11.Http11Nio2Protocol",
+                        protocol_family="NIO2",
+                        protocol_source="explicit",
+                        protocol_confidence="HIGH",
+                    )
+                ]
+            )
+        )
+
+        item = finding_by_id(evaluate(snapshot), "TC-PROTOCOL-001")
+
+        self.assertEqual((item.status, item.confidence), ("OK", "HIGH"))
+        self.assertIn("NIO2", item.evidence)
+        self.assertIn("A/B", item.recommendation)
+        self.assertNotIn("切换到 NIO2", item.recommendation)
+        self.assertNotIn("NIO2 性能更好", item.recommendation)
+
+    def test_auto_or_custom_protocol_is_unknown_instead_of_assuming_nio(self):
+        for family in ("AUTO_NIO_APR", "CUSTOM"):
+            with self.subTest(family=family):
+                snapshot = Snapshot(
+                    tomcat=TomcatConfig(
+                        connectors=[
+                            Connector(
+                                port=8080,
+                                protocol="HTTP/1.1",
+                                protocol_family=family,
+                                protocol_source="tomcat-default",
+                                protocol_confidence="LOW",
+                            )
+                        ]
+                    )
+                )
+
+                item = finding_by_id(evaluate(snapshot), "TC-PROTOCOL-001")
+
+                self.assertEqual(item.status, "UNKNOWN")
+                self.assertNotIn("切换到 NIO2", item.recommendation)
+
+    def test_old_tomcat_auto_protocol_can_be_resolved_from_manager_runtime_name(self):
+        snapshot = Snapshot(
+            runtime_connector_names=["http-nio-8080"],
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="HTTP/1.1",
+                        protocol_family="AUTO_NIO_APR",
+                        protocol_source="tomcat-default",
+                        protocol_confidence="LOW",
+                    )
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "TC-PROTOCOL-001")
+
+        self.assertEqual((item.status, item.confidence), ("OK", "MEDIUM"))
+        self.assertIn("运行态名称=NIO", item.evidence)
+
+    def test_unresolved_config_value_blocks_false_capacity_conclusion(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "metadata.tsv").write_text(
+                "tomcat_version\t11.0.24\n", encoding="utf-8"
+            )
+            (root / "limits.txt").write_text(
+                "Max open files            4096                 8192                 files\n",
+                encoding="utf-8",
+            )
+            (root / "server.xml").write_text(
+                """<Server><Service name="Catalina">
+                <Connector port="8080" maxConnections="${connection.limit}" />
+                </Service></Server>""",
+                encoding="utf-8",
+            )
+
+            snapshot = load_snapshot(root)
+
+        item = finding_by_id(evaluate(snapshot), "TC-CONN-001")
+        self.assertEqual(item.status, "UNKNOWN")
+        self.assertIn("无法解析", item.evidence)
+
+    def test_multiple_connector_fd_budget_uses_sum_not_largest_value(self):
+        snapshot = Snapshot(
+            fd_soft_limit=4096,
+            fd_peak=200,
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        max_connections=3000,
+                        max_connections_source="connector",
+                    ),
+                    Connector(
+                        port=8443,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        max_connections=3000,
+                        max_connections_source="connector",
+                    ),
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "TC-CONN-001")
+
+        self.assertEqual(item.status, "SUSPECTED")
+        self.assertIn("理论总连接容量=6,000", item.evidence)
+        self.assertIn("port=8080", item.evidence)
+        self.assertIn("port=8443", item.evidence)
+
+    def test_unlimited_connector_capacity_is_not_compared_as_a_negative_limit(self):
+        snapshot = Snapshot(
+            fd_soft_limit=4096,
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        max_connections=-1,
+                        max_connections_source="connector",
+                    )
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "TC-CONN-001")
+
+        self.assertEqual(item.status, "SUSPECTED")
+        self.assertIn("禁用 Tomcat 连接计数", item.evidence)
+        self.assertNotIn("-100.0%", item.evidence)
+
+    def test_backlog_rule_identifies_the_specific_connector_above_somaxconn(self):
+        snapshot = Snapshot(
+            somaxconn=4096,
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        accept_count=128,
+                    ),
+                    Connector(
+                        port=8443,
+                        protocol="org.apache.coyote.http11.Http11NioProtocol",
+                        accept_count=5000,
+                    ),
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "OS-BACKLOG-001")
+
+        self.assertEqual(item.status, "SUSPECTED")
+        self.assertIn("port=8443 acceptCount=5,000", item.evidence)
+        self.assertNotIn("port=8080 acceptCount=5,000", item.evidence)
+
+    def test_effective_configuration_finding_shows_values_and_sources(self):
+        snapshot = Snapshot(
+            metadata={"tomcat_version": "11.0.24"},
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="HTTP/1.1",
+                        protocol_family="NIO",
+                        protocol_source="tomcat-default",
+                        protocol_confidence="HIGH",
+                        effective_max_threads=275,
+                        max_threads_source="property-default:worker.max",
+                        max_connections=4096,
+                        max_connections_source="property:connection.limit",
+                        accept_count=777,
+                        accept_count_source="property-default:queue.depth",
+                        connection_timeout_ms=20000,
+                        connection_timeout_source="connector",
+                        keep_alive_timeout_ms=15000,
+                        keep_alive_timeout_source="connector",
+                        max_keep_alive_requests=100,
+                        max_keep_alive_requests_source="tomcat-default",
+                    )
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "TC-CONFIG-001")
+
+        self.assertEqual(item.status, "OK")
+        self.assertIn("Tomcat=11.0.24", item.evidence)
+        self.assertIn("maxThreads=275[property-default:worker.max]", item.evidence)
+        self.assertIn("maxConnections=4,096[property:connection.limit]", item.evidence)
+        self.assertIn("keepAliveTimeout=15000ms[connector]", item.evidence)
+
+    def test_virtual_thread_connector_is_complete_without_platform_max_threads(self):
+        snapshot = Snapshot(
+            metadata={"tomcat_version": "11.0.24"},
+            tomcat=TomcatConfig(
+                connectors=[
+                    Connector(
+                        port=8080,
+                        protocol="HTTP/1.1",
+                        protocol_family="NIO",
+                        protocol_source="tomcat-default",
+                        protocol_confidence="HIGH",
+                        use_virtual_threads=True,
+                        use_virtual_threads_source="connector",
+                        effective_max_threads=None,
+                        max_threads_source="virtual-threads-unbounded",
+                        min_spare_threads=None,
+                        min_spare_threads_source="not-applicable:virtual-threads",
+                        max_connections=8192,
+                        max_connections_source="tomcat-default",
+                        accept_count=100,
+                        accept_count_source="tomcat-default",
+                        connection_timeout_ms=60000,
+                        connection_timeout_source="tomcat-default",
+                        keep_alive_timeout_ms=60000,
+                        keep_alive_timeout_source="inherited:connectionTimeout",
+                        max_keep_alive_requests=100,
+                        max_keep_alive_requests_source="tomcat-default",
+                    )
+                ]
+            ),
+        )
+
+        item = finding_by_id(evaluate(snapshot), "TC-CONFIG-001")
+
+        self.assertEqual(item.status, "OK")
+        self.assertIn("virtualThreads=true[connector]", item.evidence)
+        self.assertIn("maxThreads=virtual/unbounded", item.evidence)
 
 
 if __name__ == "__main__":

@@ -188,6 +188,8 @@ Validation: FD peak remains below 70% and no open-file failures occur.
 
 - 多行 XML、多个 Connector、共享 Executor、缺失属性和自定义协议解析。
 - cgroup v1/v2 CPU 与内存限制归一化。
+- cgroup v1/v2 祖先 `pids.current/max/events` 同层配对和最紧张层级选择。
+- Manager Status 首列、中间列和末列为空时保持字段位置。
 - FD、线程池、backlog、内存和 GC 规则在阈值边界的状态与置信度。
 - 缠绕在 JDBC URL、JVM 参数、XML 属性和异常文本中的模拟秘密均被脱敏。
 - 文本与 JSON 报告字段一致，`UNKNOWN` 不被渲染成正常。
@@ -201,6 +203,7 @@ Validation: FD peak remains below 70% and no open-file failures occur.
 - 报告和临时文件权限安全，目标文件存在时不覆盖。
 - 对测试实例目录运行前后计算哈希，证明脚本没有修改任何 Tomcat 或 OS 测试文件。
 - 包含模拟密码、Token 和 JDBC 凭据的 fixture，验证最终报告中不存在明文。
+- 被性能键引用但类型非法的模拟秘密也不得进入文本或 JSON 报告。
 
 ### 12.3 自动检查
 
@@ -223,3 +226,13 @@ CI 在 Linux 上运行上述检查。测试不依赖真实 Tomcat、root 权限�
 - 没有运行态数据时，线程池、连接池和 GC 的动态瓶颈不会被武断判定。
 - 建议以实测数据、资源约束和计算公式为依据，不出现固定的 CPU×50、内存 50%、统一 65535 等万能值。
 - 所有单元测试、集成测试、Shell 语法检查和 warning 级 ShellCheck 均通过。
+
+## 14. 后续确认的覆盖扩展
+
+- 解析和真实启动验证覆盖 Tomcat 8.0、8.5、9.0、10.1、11.0；根据版本区分 Connector 默认值。
+- 识别 `${name}`、`${name:-default}`、组合属性表达式及共享 Executor 的有效值来源；无法解析时输出 `UNKNOWN`，不套用默认值。
+- 识别 NIO/NIO2/APR/BIO。Tomcat 8/8.5/9 的 `HTTP/1.1` 自动选择只有在 Manager/JMX 运行态名称提供证据时才解析为具体实现。
+- NIO2 不被视为通用性能升级；协议切换建议必须依赖同环境 A/B 的吞吐、P95/P99、CPU、GC 和错误率证据。
+- 新增 Tomcat 线程池、JVM 线程峰值、线程栈预算、`RLIMIT_NPROC` 与 cgroup pids 上限的联动判断。
+- Connector `useVirtualThreads=true` 与 `StandardVirtualThreadExecutor` 都不套用平台线程池的 `maxThreads=200` / `minSpareThreads=25` 默认值；自定义 Executor 不猜测标准默认值，避免错误的线程栈和 pids 容量结论。
+- 真实测试只验证兼容性、识别准确性、采样链路和只读性；无生产业务负载时不对性能优劣或最佳参数作结论。

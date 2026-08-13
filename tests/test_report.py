@@ -6,8 +6,10 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tomcat_analyze import main
+from tomcat_diag.input import load_snapshot
 from tomcat_diag.model import Finding, Snapshot
 from tomcat_diag.report import render_json, render_text
+from tomcat_diag.rules import evaluate
 
 
 class ReportTests(unittest.TestCase):
@@ -15,6 +17,10 @@ class ReportTests(unittest.TestCase):
         self.snapshot = Snapshot(
             metadata={
                 "pid": "123",
+                "os_pretty_name": "Rocky Linux 9.7 (Blue Onyx)",
+                "kernel_release": "5.14.0-test.el9.x86_64",
+                "architecture": "x86_64",
+                "tomcat_version": "11.0.24",
                 "catalina_base": "/srv/tomcat/app",
                 "sample_started_at": "2026-08-12T14:00:00+08:00",
                 "sample_ended_at": "2026-08-12T14:01:00+08:00",
@@ -77,6 +83,14 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report["summary"]["UNKNOWN"], 1)
         self.assertEqual(report["summary"]["OK"], 0)
 
+    def test_text_target_includes_detected_tomcat_version(self):
+        report = render_text(self.snapshot, self.findings)
+
+        self.assertIn("tomcat_version: 11.0.24", report)
+        self.assertIn("os_pretty_name: Rocky Linux 9.7 (Blue Onyx)", report)
+        self.assertIn("kernel_release: 5.14.0-test.el9.x86_64", report)
+        self.assertIn("architecture: x86_64", report)
+
     def test_analyzer_can_render_to_stdout_for_secure_shell_publication(self):
         with TemporaryDirectory() as directory:
             input_dir = Path(directory)
@@ -94,6 +108,65 @@ class ReportTests(unittest.TestCase):
         payload = json.loads(output.getvalue())
         self.assertIn("findings", payload)
         self.assertIn("READ-ONLY", payload["read_only"])
+
+    def test_analyzer_filters_jvm_system_properties_without_echoing_unrelated_secrets(self):
+        with TemporaryDirectory() as directory:
+            server_xml = Path(directory) / "server.xml"
+            server_xml.write_text(
+                """<Server><Service name="Catalina">
+                <Connector port="${http.port:-8080}"
+                    maxConnections="${connection.limit}"
+                    keystorePass="${tls.password}" />
+                </Service></Server>""",
+                encoding="utf-8",
+            )
+            stdin = StringIO(
+                "123:\nhttp.port=18080\nconnection.limit=4096\n"
+                "tls.password=top-secret\nunrelated.token=hidden\n"
+            )
+            output = StringIO()
+
+            from unittest.mock import patch
+
+            with patch("sys.stdin", stdin), redirect_stdout(output):
+                exit_code = main(
+                    ["--filter-system-properties", "--server-xml", str(server_xml)]
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            set(output.getvalue().splitlines()),
+            {"connection.limit\t4096", "http.port\t18080"},
+        )
+        self.assertNotIn("top-secret", output.getvalue())
+        self.assertNotIn("hidden", output.getvalue())
+
+    def test_referenced_invalid_property_cannot_leak_to_text_or_json_report(self):
+        secret = "supersecret"
+        with TemporaryDirectory() as directory:
+            input_dir = Path(directory)
+            (input_dir / "metadata.tsv").write_text(
+                "tomcat_version\t11.0.24\n", encoding="utf-8"
+            )
+            (input_dir / "server.xml").write_text(
+                """<Server><Service name="Catalina">
+                <Connector port="8080" maxConnections="${connection.limit}" />
+                </Service></Server>""",
+                encoding="utf-8",
+            )
+            # This models a hostile or accidentally sensitive value arriving
+            # after collection; report rendering must remain safe on its own.
+            (input_dir / "jvm_properties.tsv").write_text(
+                f"connection.limit\t{secret}\n", encoding="utf-8"
+            )
+
+            snapshot = load_snapshot(input_dir)
+            findings = evaluate(snapshot)
+            reports = render_text(snapshot, findings), render_json(snapshot, findings)
+
+        for report in reports:
+            self.assertNotIn(secret, report)
+            self.assertIn("invalid integer maxConnections", report)
 
 
 if __name__ == "__main__":

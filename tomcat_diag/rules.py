@@ -7,6 +7,7 @@ This makes collection gaps visible instead of silently treating them as healthy.
 from __future__ import annotations
 
 import math
+import re
 from statistics import mean
 from typing import Iterable, List, Optional
 
@@ -67,6 +68,26 @@ def _format_bytes(value: int) -> str:
     return f"{value:,} bytes"
 
 
+def _configured_thread_capacity(snapshot: Snapshot) -> Optional[int]:
+    """Sum distinct Tomcat thread pools without double-counting Executors."""
+
+    if not snapshot.tomcat or not snapshot.tomcat.connectors:
+        return snapshot.connector_max_threads
+    pools = {}
+    for index, connector in enumerate(snapshot.tomcat.connectors):
+        if connector.use_virtual_threads is True:
+            continue
+        if connector.effective_max_threads is None:
+            continue
+        key = (
+            f"executor:{connector.executor}"
+            if connector.executor
+            else f"connector:{index}"
+        )
+        pools[key] = connector.effective_max_threads
+    return sum(pools.values()) if pools else snapshot.connector_max_threads
+
+
 def _fd_rule(snapshot: Snapshot) -> Finding:
     if snapshot.fd_peak is None or not snapshot.fd_soft_limit:
         return _unknown(
@@ -110,17 +131,81 @@ def _fd_rule(snapshot: Snapshot) -> Finding:
 
 
 def _connection_rule(snapshot: Snapshot) -> Finding:
-    configured = snapshot.connector_max_connections
     limit = snapshot.fd_soft_limit
-    if configured is None or not limit:
+    connectors = snapshot.tomcat.connectors if snapshot.tomcat else []
+    configured = snapshot.connector_max_connections
+    unresolved = []
+    unlimited = []
+    details = []
+    if connectors:
+        finite = []
+        for item in connectors:
+            port = item.port if item.port is not None else "unknown"
+            source = item.max_connections_source
+            if item.max_connections is None:
+                unresolved.append(f"port={port} maxConnections 来源={source}")
+                details.append(f"port={port}:未知[{source}]")
+            elif item.max_connections < 0:
+                unlimited.append(item)
+                details.append(
+                    f"port={port}:unlimited({item.max_connections})[{source}]"
+                )
+            else:
+                finite.append(item.max_connections)
+                details.append(f"port={port}:{item.max_connections:,}[{source}]")
+        configured = sum(finite) if finite else None
+    if not limit:
+        return _unknown(
+            "TC-CONN-001",
+            "Tomcat connector",
+            "连接容量与 FD 限制",
+            "缺少目标进程 FD soft limit。",
+            "读取目标进程的实际限制，并与每个 Connector 的容量求和比较。",
+        )
+    if unlimited:
+        evidence = (
+            "以下 Connector 使用 maxConnections=-1，禁用 Tomcat 连接计数："
+            + "；".join(details)
+            + f"；进程 FD soft limit={limit:,}。"
+        )
+        return _finding(
+            "TC-CONN-001",
+            "Tomcat connector",
+            "SUSPECTED",
+            "MEDIUM",
+            "MEDIUM",
+            "Connector 未设置自身连接上限",
+            evidence,
+            "连接容量最终仍受进程 FD、内存和下游资源限制，突发连接可能先触及这些约束。",
+            "根据实测连接峰值、每连接内存、非 socket FD 和下游容量评估是否需要有限上限；不要套用固定值。",
+            "代表性峰值下 FD、RSS、积压与拒绝连接均保持可解释余量。",
+        )
+    if configured is None:
+        evidence = (
+            "无法解析 Connector 有效连接容量：" + "；".join(unresolved) + "。"
+            if unresolved
+            else "缺少 Connector maxConnections 或目标进程 FD soft limit。"
+        )
         return _unknown(
             "TC-CONN-001", "Tomcat connector", "连接容量与 FD 限制",
-            "缺少 Connector maxConnections 或目标进程 FD soft limit。",
+            evidence,
             "解析目标 Connector，并读取目标进程的实际限制。",
         )
+    if unresolved and configured < limit:
+        return _unknown(
+            "TC-CONN-001",
+            "Tomcat connector",
+            "连接容量与 FD 限制",
+            f"已知 Connector 理论容量合计={configured:,}，但仍有无法解析项："
+            + "；".join(unresolved)
+            + f"；进程 FD soft limit={limit:,}。",
+            "解析剩余属性占位符或从运行态 JMX/Manager 获取有效值后再判断总容量。",
+        )
     evidence = (
-        f"Connector maxConnections={configured:,}；进程 FD soft limit={limit:,}"
+        f"Connector 理论总连接容量={configured:,}；进程 FD soft limit={limit:,}"
     )
+    if details:
+        evidence += "；逐 Connector=" + "，".join(details)
     if configured >= limit:
         return _finding(
             "TC-CONN-001", "Tomcat connector", "SUSPECTED", "MEDIUM", "MEDIUM",
@@ -146,6 +231,77 @@ def _connection_rule(snapshot: Snapshot) -> Finding:
     )
 
 
+def _protocol_rule(snapshot: Snapshot) -> Finding:
+    if not snapshot.tomcat or not snapshot.tomcat.connectors:
+        return _unknown(
+            "TC-PROTOCOL-001",
+            "Tomcat connector",
+            "Connector I/O 实现",
+            "缺少可解析的 Connector 配置。",
+            "确认 CATALINA_BASE/conf/server.xml 与目标实例一致。",
+        )
+    connectors = snapshot.tomcat.connectors
+    runtime_by_port = {}
+    for name in snapshot.runtime_connector_names:
+        lowered = name.lower()
+        family = None
+        for candidate in ("nio2", "nio", "apr", "bio"):
+            if f"-{candidate}-" in f"-{lowered}-":
+                family = candidate.upper()
+                break
+        port_match = re.search(r"-(\d+)$", lowered)
+        if family and port_match:
+            runtime_by_port.setdefault(int(port_match.group(1)), set()).add(family)
+
+    unresolved = []
+    evidence_rows = []
+    confidences = []
+    for item in connectors:
+        family = item.protocol_family
+        confidence = item.protocol_confidence
+        runtime = runtime_by_port.get(item.port, set())
+        if family == "AUTO_NIO_APR" and len(runtime) == 1:
+            family = next(iter(runtime))
+            confidence = "MEDIUM"
+            runtime_text = f"，运行态名称={family}"
+        else:
+            runtime_text = ""
+        if family in {"UNKNOWN", "UNKNOWN_DEFAULT", "AUTO_NIO_APR", "CUSTOM"}:
+            unresolved.append(item)
+        confidences.append(confidence)
+        evidence_rows.append(
+            f"port={item.port if item.port is not None else 'unknown'} "
+            f"protocol={family}（来源={item.protocol_source}{runtime_text}）"
+        )
+    evidence = "；".join(evidence_rows) + "。"
+    recommendation = (
+        "不要仅因 API 名称更新就在 NIO 与 NIO2 之间切换；如需比较，"
+        "应在相同 Tomcat/JDK/配置和代表性业务负载下做 A/B 测试，"
+        "同时比较吞吐、P95/P99、CPU、GC 与错误率。"
+    )
+    if unresolved:
+        return _unknown(
+            "TC-PROTOCOL-001",
+            "Tomcat connector",
+            "Connector I/O 实现尚未完全确定",
+            evidence,
+            recommendation
+            + " 对 Tomcat 8/8.5/9 的 HTTP/1.1 自动选择，应以运行态 Connector 名称或 JMX 确认。",
+        )
+    return _finding(
+        "TC-PROTOCOL-001",
+        "Tomcat connector",
+        "OK",
+        "INFO",
+        "HIGH" if all(value == "HIGH" for value in confidences) else "MEDIUM",
+        "已识别 Connector I/O 实现",
+        evidence,
+        "连接器类型本身不能证明存在性能瓶颈。",
+        recommendation,
+        "只有 A/B 数据显示吞吐或尾延迟稳定改善且资源代价可接受时，才考虑切换实现。",
+    )
+
+
 def _backlog_rule(snapshot: Snapshot) -> Finding:
     overflows = snapshot.listen_overflows_delta or 0
     drops = snapshot.listen_drops_delta or 0
@@ -158,17 +314,54 @@ def _backlog_rule(snapshot: Snapshot) -> Finding:
             "先确认应用 accept 能力与线程阻塞，再联合核对 acceptCount、somaxconn 和 SYN backlog；不要单独无限放大队列。",
             "相同负载下溢出计数不再增长，连接建立延迟恢复正常。",
         )
-    if snapshot.accept_count is None or snapshot.somaxconn is None:
+    if snapshot.somaxconn is None:
         return _unknown(
             "OS-BACKLOG-001", "OS networking", "监听队列容量",
-            "缺少 Tomcat acceptCount 或 net.core.somaxconn。",
+            "缺少 net.core.somaxconn。",
             "读取 Connector 配置和只读 sysctl，并在业务峰值采样监听计数器。",
         )
-    evidence = (
-        f"Tomcat acceptCount={snapshot.accept_count:,}；"
-        f"net.core.somaxconn={snapshot.somaxconn:,}；本次未观测到监听溢出增长。"
-    )
-    if snapshot.accept_count > snapshot.somaxconn:
+    connectors = snapshot.tomcat.connectors if snapshot.tomcat else []
+    if connectors:
+        unresolved = [
+            item for item in connectors if item.accept_count is None
+        ]
+        offenders = [
+            item
+            for item in connectors
+            if item.accept_count is not None
+            and item.accept_count > snapshot.somaxconn
+        ]
+        connector_evidence = "；".join(
+            f"port={item.port if item.port is not None else 'unknown'} "
+            f"acceptCount={item.accept_count:,}[{item.accept_count_source}]"
+            for item in connectors
+            if item.accept_count is not None
+        )
+        if unresolved and not offenders:
+            return _unknown(
+                "OS-BACKLOG-001",
+                "OS networking",
+                "监听队列容量",
+                f"net.core.somaxconn={snapshot.somaxconn:,}；部分 Connector acceptCount 无法解析。",
+                "解析属性占位符，并在业务峰值采样监听溢出计数。",
+            )
+        evidence = (
+            f"net.core.somaxconn={snapshot.somaxconn:,}；{connector_evidence}；"
+            "本次未观测到监听溢出增长。"
+        )
+    else:
+        if snapshot.accept_count is None:
+            return _unknown(
+                "OS-BACKLOG-001", "OS networking", "监听队列容量",
+                "缺少 Tomcat acceptCount。",
+                "读取 Connector 配置，并在业务峰值采样监听计数器。",
+            )
+        offenders = [snapshot] if snapshot.accept_count > snapshot.somaxconn else []
+        evidence = (
+            f"Tomcat acceptCount={snapshot.accept_count:,}；"
+            f"net.core.somaxconn={snapshot.somaxconn:,}；本次未观测到监听溢出增长。"
+        )
+    if offenders:
         return _finding(
             "OS-BACKLOG-001", "OS networking", "SUSPECTED", "MEDIUM", "MEDIUM",
             "Tomcat 队列配置可能被内核上限截断", evidence,
@@ -181,6 +374,98 @@ def _backlog_rule(snapshot: Snapshot) -> Finding:
         "监听队列未见容量冲突", evidence,
         "本次窗口未发现监听队列限制。", "无需仅凭当前值修改内核队列。",
         "在更有代表性的峰值窗口复核内核计数器。",
+    )
+
+
+def _effective_config_rule(snapshot: Snapshot) -> Finding:
+    if not snapshot.tomcat or not snapshot.tomcat.connectors:
+        return _unknown(
+            "TC-CONFIG-001",
+            "Tomcat connector",
+            "有效 Connector 配置",
+            "缺少可解析的 Connector 配置。",
+            "确认 CATALINA_BASE/conf/server.xml 属于目标实例。",
+        )
+    version = snapshot.metadata.get("tomcat_version", "unknown")
+    rows = []
+    incomplete = False
+    for item in snapshot.tomcat.connectors:
+        port = item.port if item.port is not None else "unknown"
+        if item.use_virtual_threads is True:
+            threads = "virtual/unbounded"
+        else:
+            threads = (
+                f"{item.effective_max_threads:,}" if item.effective_max_threads is not None else "未知"
+            )
+        connections = (
+            f"{item.max_connections:,}" if item.max_connections is not None else "未知"
+        )
+        backlog = f"{item.accept_count:,}" if item.accept_count is not None else "未知"
+        connection_timeout = (
+            f"{item.connection_timeout_ms}ms"
+            if item.connection_timeout_ms is not None
+            else "未知"
+        )
+        keepalive_timeout = (
+            f"{item.keep_alive_timeout_ms}ms"
+            if item.keep_alive_timeout_ms is not None
+            else "未知"
+        )
+        rows.append(
+            f"port={port} protocol={item.protocol_family}[{item.protocol_source}] "
+            f"virtualThreads={str(item.use_virtual_threads).lower() if item.use_virtual_threads is not None else '未知'}"
+            f"[{item.use_virtual_threads_source}] "
+            f"maxThreads={threads}[{item.max_threads_source}] "
+            f"minSpareThreads={item.min_spare_threads if item.min_spare_threads is not None else '未知'}"
+            f"[{item.min_spare_threads_source}] "
+            f"maxConnections={connections}[{item.max_connections_source}] "
+            f"acceptCount={backlog}[{item.accept_count_source}] "
+            f"connectionTimeout={connection_timeout}[{item.connection_timeout_source}] "
+            f"keepAliveTimeout={keepalive_timeout}[{item.keep_alive_timeout_source}] "
+            f"maxKeepAliveRequests={item.max_keep_alive_requests if item.max_keep_alive_requests is not None else '未知'}"
+            f"[{item.max_keep_alive_requests_source}]"
+        )
+        thread_capacity_unknown = (
+            item.use_virtual_threads is not True
+            and item.effective_max_threads is None
+        )
+        incomplete = (
+            incomplete
+            or item.use_virtual_threads is None
+            or thread_capacity_unknown
+            or any(
+                value is None
+                for value in (
+                    item.max_connections,
+                    item.accept_count,
+                    item.connection_timeout_ms,
+                    item.keep_alive_timeout_ms,
+                )
+            )
+        )
+    evidence = f"Tomcat={version}；" + "；".join(rows) + "。"
+    if snapshot.tomcat.warnings or incomplete:
+        warning_text = "；".join(snapshot.tomcat.warnings)
+        if warning_text:
+            evidence += f" 解析提示：{warning_text}。"
+        return _unknown(
+            "TC-CONFIG-001",
+            "Tomcat connector",
+            "有效 Connector 配置未完全确定",
+            evidence,
+            "解析属性占位符、缺失 Executor 或运行时覆盖来源后，再使用这些值参与容量判断。",
+        )
+    return _finding(
+        "TC-CONFIG-001",
+        "Tomcat connector",
+        "OK",
+        "INFO",
+        "HIGH",
+        "已解析有效 Connector 配置及来源",
+        evidence,
+        "配置来源已明确，但值是否适合业务仍需运行态证据。",
+        "保持现状；只有相应容量或延迟证据出现时才计算候选调整范围。",
+        "在代表性负载窗口把各 Connector 指标与对应端口、线程池及 OS 限制关联验证。",
     )
 
 
@@ -257,6 +542,105 @@ def _thread_rule(snapshot: Snapshot) -> Finding:
     )
 
 
+def _thread_limit_rule(snapshot: Snapshot) -> Finding:
+    configured = _configured_thread_capacity(snapshot)
+    process_peak = snapshot.process_thread_peak
+    pids_peak = snapshot.cgroup_pids_peak
+    pids_limit = snapshot.cgroup_pids_limit
+    constrained_current = snapshot.cgroup_pids_constrained_current
+    constrained_limit = snapshot.cgroup_pids_constrained_limit
+    constrained_ratio = snapshot.cgroup_pids_utilization_peak
+    process_limit = snapshot.process_limit_soft
+    local_events = snapshot.cgroup_pids_events_delta or 0
+    hierarchical_events = snapshot.cgroup_pids_hierarchical_events_delta or 0
+    facts = []
+    if configured is not None:
+        facts.append(f"Tomcat 线程池理论容量/maxThreads={configured:,}")
+    if process_peak is not None:
+        facts.append(f"JVM Threads 峰值={process_peak:,}")
+    if pids_peak is not None:
+        facts.append(f"目标叶 cgroup pids.current 峰值={pids_peak:,}")
+    if pids_limit:
+        facts.append(f"cgroup 层级有效 pids.max={pids_limit:,}")
+    if constrained_current is not None and constrained_limit:
+        facts.append(
+            f"最紧张 cgroup 层级 pids={constrained_current:,}/{constrained_limit:,}"
+            f"（{constrained_current / constrained_limit:.1%}）"
+        )
+    if process_limit:
+        facts.append(f"RLIMIT_NPROC soft={process_limit:,}")
+    if snapshot.cgroup_pids_events_delta is not None:
+        facts.append(f"本地 pids.events 增量={local_events:,}")
+    if snapshot.cgroup_pids_hierarchical_events_delta is not None:
+        facts.append(
+            f"目标叶 cgroup 层级 pids.events 增量={hierarchical_events:,}"
+            "（含后代，单独不可归因 Tomcat）"
+        )
+    evidence = "；".join(facts) + ("。" if facts else "")
+
+    if not facts or (
+        configured is None
+        and process_peak is None
+        and pids_peak is None
+        and constrained_ratio is None
+        and snapshot.cgroup_pids_events_delta is None
+        and snapshot.cgroup_pids_hierarchical_events_delta is None
+    ):
+        return _unknown(
+            "OS-THREAD-LIMIT-001",
+            "OS/container/Tomcat",
+            "线程与进程数量上限",
+            evidence or "缺少 JVM 线程峰值、Tomcat 线程池容量及 pids 使用量。",
+            "读取 /proc/<pid>/status、RLIMIT_NPROC 与目标 cgroup 的 pids.current/pids.max。",
+        )
+
+    if local_events > 0 or (constrained_ratio is not None and constrained_ratio >= 0.9):
+        return _finding(
+            "OS-THREAD-LIMIT-001", "OS/container/Tomcat", "CONFIRMED", "HIGH", "HIGH",
+            "cgroup 线程/进程容量余量不足", evidence,
+            "新线程或同 cgroup 中的新进程可能创建失败，Tomcat 扩线程也无法突破该边界。",
+            "先定位同 cgroup 的任务构成与线程增长来源；只有线程确有需求且 CPU、内存和下游均有余量时，才联合评估线程池及 pids 容量。",
+            "代表性峰值低于 pids.max 的 70%，且本地 pids.events 不再增长。",
+        )
+
+    if hierarchical_events > 0:
+        return _finding(
+            "OS-THREAD-LIMIT-001", "OS/container/Tomcat", "SUSPECTED", "MEDIUM", "MEDIUM",
+            "目标 cgroup 层级出现 pids 限制事件，但尚不能归因 Tomcat", evidence,
+            "事件可能来自目标叶 cgroup 的后代任务；仅凭层级计数不能证明 Tomcat 或其所在层本地创建线程失败。",
+            "核对目标 cgroup 的任务层级、应用日志中的 unable to create native thread/EAGAIN，并结合本地事件与同期 pids.current 定位来源。",
+            "在相同峰值窗口中，本地事件不增长、层级事件来源已定位，且各层 pids 使用率低于 70%。",
+        )
+
+    ratios = []
+    if constrained_ratio is not None:
+        ratios.append(constrained_ratio)
+    # RLIMIT_NPROC is shared by the real user, so this comparison can expose a
+    # risk but cannot prove the Tomcat process alone exhausted the allowance.
+    if process_peak is not None and process_limit:
+        ratios.append(process_peak / process_limit)
+    effective_static_limits = [
+        value for value in (pids_limit, process_limit) if value is not None and value > 0
+    ]
+    if configured is not None and effective_static_limits:
+        ratios.append(configured / min(effective_static_limits))
+    if ratios and max(ratios) >= 0.8:
+        return _finding(
+            "OS-THREAD-LIMIT-001", "OS/container/Tomcat", "SUSPECTED", "MEDIUM", "MEDIUM",
+            "线程池容量与 OS/cgroup 上限余量偏小", evidence,
+            "线程池触顶或其他同组任务增长时，可能先碰到 pids/RLIMIT 边界。",
+            "核对同 UID 和同 cgroup 的其他任务，并用实测线程峰值、Xss、CPU 和下游容量联合计算候选值；不要只提高 maxThreads。",
+            "峰值覆盖业务高峰且各层使用率低于 70%，无 unable to create native thread 或 pids.max 事件。",
+        )
+    return _finding(
+        "OS-THREAD-LIMIT-001", "OS/container/Tomcat", "OK", "INFO", "MEDIUM",
+        "线程数量上限未见直接冲突", evidence,
+        "本次数据未显示线程创建边界正在限制 Tomcat。",
+        "无需仅凭 maxThreads 配置修改 pids 或 RLIMIT；继续覆盖业务峰值采样。",
+        "持续观察 JVM Threads、pids.current 和线程池饱和度。",
+    )
+
+
 def _jvm_memory_rule(snapshot: Snapshot) -> Finding:
     oom_kills = snapshot.cgroup_oom_kill_delta or 0
     oom_events = snapshot.cgroup_oom_delta or 0
@@ -278,7 +662,22 @@ def _jvm_memory_rule(snapshot: Snapshot) -> Finding:
             "读取 cgroup 限制和允许列表 JVM flags；同时采集 RSS 与堆峰值。",
         )
     ratio = xmx / limit
-    evidence = f"Xmx={_format_bytes(xmx)}；有效内存={_format_bytes(limit)}（{ratio:.1%}）。"
+    thread_capacity = _configured_thread_capacity(snapshot)
+    stack_reservation = None
+    if snapshot.thread_stack_bytes is not None and thread_capacity is not None:
+        stack_reservation = snapshot.thread_stack_bytes * thread_capacity
+    evidence = f"Xmx={_format_bytes(xmx)}；有效内存={_format_bytes(limit)}（{ratio:.1%}）"
+    known_budget = xmx
+    if stack_reservation is not None:
+        known_budget += stack_reservation
+        evidence += (
+            f"；Tomcat 线程池容量={thread_capacity:,}，线程栈理论预留="
+            f"{_format_bytes(stack_reservation)}"
+        )
+    if snapshot.max_direct_memory_bytes is not None:
+        known_budget += snapshot.max_direct_memory_bytes
+        evidence += f"；显式 DirectMemory={_format_bytes(snapshot.max_direct_memory_bytes)}"
+    evidence += "。"
     if snapshot.rss_peak_bytes is not None and snapshot.rss_peak_bytes / limit >= 0.9:
         return _finding(
             "JVM-MEM-001", "JVM/container", "CONFIRMED", "HIGH", "HIGH",
@@ -299,6 +698,14 @@ def _jvm_memory_rule(snapshot: Snapshot) -> Finding:
             "线程栈、Metaspace、直接内存和 socket buffer 可用空间可能不足。",
             "补充 RSS、堆峰值和 native memory 数据，再按有效内存减去实测非堆峰值与安全余量计算候选 Xmx。",
             "在代表性负载下验证 RSS、GC、OOM 与吞吐变化。",
+        )
+    if known_budget / limit >= 0.85 and known_budget > xmx:
+        return _finding(
+            "JVM-MEM-001", "JVM/container", "SUSPECTED", "MEDIUM", "MEDIUM",
+            "堆、线程栈与显式直接内存预算可能冲突", evidence,
+            "线程增长时，Metaspace、代码缓存、socket buffer 等尚未计入部分的余量可能不足。",
+            "用运行态线程峰值与 native memory/RSS 校正理论预留，再联合评估 Xmx、Xss 和线程池容量；理论栈预留不等于已提交 RSS。",
+            "代表性峰值下 RSS 保持安全余量，且无 native thread/OOM/持续回收事件。",
         )
     return _finding(
         "JVM-MEM-001", "JVM/container", "OK", "INFO", "MEDIUM",
@@ -528,10 +935,13 @@ def evaluate(snapshot: Snapshot) -> List[Finding]:
     """Evaluate all first-version rules in stable report order."""
 
     return [
+        _effective_config_rule(snapshot),
+        _protocol_rule(snapshot),
         _fd_rule(snapshot),
         _connection_rule(snapshot),
         _backlog_rule(snapshot),
         _thread_rule(snapshot),
+        _thread_limit_rule(snapshot),
         _jvm_memory_rule(snapshot),
         _os_memory_rule(snapshot),
         _cpu_rule(snapshot),

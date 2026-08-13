@@ -11,6 +11,7 @@ import unittest
 from tomcat_analyze import main
 from tomcat_diag.status import (
     fetch_status_xml,
+    format_status_lines,
     format_status_tsv,
     parse_status_xml,
     read_password_file,
@@ -44,6 +45,39 @@ class StatusTests(unittest.TestCase):
         self.assertIsNone(sample.thread_busy)
         self.assertIsNone(sample.thread_max)
         self.assertEqual(sample.warnings, ["connector bad has invalid thread metrics"])
+
+    def test_line_record_preserves_leading_internal_and_trailing_empty_fields(self):
+        leading_and_trailing = parse_status_xml(
+            b'<status><connector name="no-threads"><requestInfo requestCount="123" errorCount="4" processingTime="567" /></connector></status>'
+        )
+        internal = parse_status_xml(
+            b'<status><jvm><memory total="1000" free="100" /></jvm><connector name="http-nio-8080"><threadInfo maxThreads="10" currentThreadsBusy="5" /></connector></status>'
+        )
+
+        self.assertEqual(
+            format_status_lines(leading_and_trailing).splitlines(),
+            [
+                "connector_name=",
+                "thread_busy=",
+                "thread_max=",
+                "request_count=123",
+                "error_count=4",
+                "processing_time_ms=567",
+                "heap_used_bytes=",
+            ],
+        )
+        self.assertEqual(
+            format_status_lines(internal).splitlines(),
+            [
+                "connector_name=http-nio-8080",
+                "thread_busy=5",
+                "thread_max=10",
+                "request_count=",
+                "error_count=",
+                "processing_time_ms=",
+                "heap_used_bytes=900",
+            ],
+        )
 
     def test_url_rejects_embedded_credentials_and_non_http_schemes(self):
         for url in (

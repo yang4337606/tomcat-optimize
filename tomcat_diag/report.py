@@ -51,6 +51,10 @@ def render_text(snapshot: Snapshot, findings: Iterable[Finding]) -> str:
     safe_metadata = redact_mapping(snapshot.metadata)
     for key in (
         "pid",
+        "os_pretty_name",
+        "kernel_release",
+        "architecture",
+        "tomcat_version",
         "catalina_home",
         "catalina_base",
         "collection_mode",

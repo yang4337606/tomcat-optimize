@@ -34,6 +34,8 @@
 
 建议使用运行 Tomcat 的同一用户执行，以便读取 `/proc/<pid>` 并使用 JVM 诊断命令。工具不会自动调用 `sudo`。Python 不可用时仍会生成私有的 `INCOMPLETE` 基础报告，但不会声称完成 XML 或综合分析。
 
+已验证的解析范围为 Tomcat 8.0、8.5、9.0、10.1 和 11.0。Tomcat 8.0/8.5 已停止维护；这里的“已验证”只表示诊断工具能识别其 Connector 配置，不表示建议继续在生产使用这些版本。
+
 ## 使用方法
 
 先定位目标实例：
@@ -110,8 +112,12 @@ chmod 600 /secure/path/manager-password
 
 - `CATALINA_HOME` / `CATALINA_BASE` / PID 是否属于同一实例
 - 多行 `server.xml`、多个 Connector 和共享 Executor
-- `maxConnections`、`acceptCount`、有效 `maxThreads` 与 OS 限制是否一致
+- `${name}`、`${name:-default}` 和组合占位符；仅从目标 JVM 系统属性中提取配置实际引用的性能键，未解析值保持 `UNKNOWN`
+- NIO、NIO2、APR、BIO、自定义协议、Connector `useVirtualThreads`、`StandardVirtualThreadExecutor`，以及 Tomcat 8/8.5/9 `HTTP/1.1` 运行时自动选择的不确定性
+- `maxConnections`、`acceptCount`、超时、keep-alive、有效 `maxThreads` / `minSpareThreads` 与值来源
 - 有 Status 数据时的线程池 P95、连续饱和、请求/error/processingTime 增量
+
+NIO 是 10.1/11 的默认实现；NIO2 并不天然更快。工具不会仅凭协议名称建议切换。若要比较，必须在相同 Tomcat、JDK、配置和代表性业务负载下做 A/B，并同时比较吞吐、P95/P99、CPU、GC 和错误率。
 
 ### JVM
 
@@ -123,9 +129,10 @@ chmod 600 /secure/path/manager-password
 ### OS 与内核
 
 - 进程 `LimitNOFILE`、FD 实测峰值和 Connector 连接容量
+- Tomcat 线程池、JVM `Threads`、`RLIMIT_NPROC` 与 cgroup `pids.current/pids.max/pids.events` 的容量链
 - `acceptCount` 与 `net.core.somaxconn` 的静态冲突及监听溢出证据
 - `net.ipv4.tcp_max_syn_backlog`、TCP 重传和 conntrack 使用率
-- cgroup v1/v2 CPU 和内存限额、CPU throttling、memory events
+- cgroup v1/v2 CPU、内存和 pids 祖先限额；`pids.current/max` 按同一层级成对采样，v2 本地与层级 `pids.events` 分开归因，另采 CPU throttling、memory events
 - CPU、内存和 I/O PSI；进程 I/O、Swap 与 major fault
 
 工具不会默认推荐 `somaxconn=65535`、`fs.file-max=2097152`、`vm.swappiness=0`、固定堆百分比或“CPU 核数 × 固定倍数”。阈值和公式会显示在报告证据中，并用于提示验证，而不是自动修改。
@@ -133,7 +140,7 @@ chmod 600 /secure/path/manager-password
 ## 数据安全
 
 - 不复制完整 `setenv.sh`、完整进程命令行、环境变量、Tomcat 日志或应用配置。
-- JVM 参数只保留性能相关允许列表。
+- JVM 参数只保留性能相关允许列表；仅收集被性能字段引用且符合该字段类型的 JVM 属性，解析错误不回显原值。
 - `password`、`secret`、`token`、URL userinfo、Authorization 和常见 JDBC 凭据会被脱敏。
 - 配置文件只在本机内存中解析；最终报告不包含 `server.xml` 原文。
 - 任何正常路径都不写入 Tomcat、JVM、cgroup 或 `/proc/sys`。
@@ -147,12 +154,16 @@ python3 -m unittest discover -s tests -v
 bash tests/integration/run.sh
 ```
 
-测试 fixture 覆盖多行 XML、Executor、cgroup v1/v2、多实例拒绝、路径空格、动态采样、进程中途退出、JDK 17 `jstat` 列布局、无 Python 降级、报告权限、目标不覆盖和模拟秘密脱敏。
+`tests/integration/real_tomcat_matrix.sh JDK_HOME DOWNLOAD_DIR` 是可选的真实实例测试入口。它需要本地已有且已校验的 Apache Tomcat 归档，串行启动 8.0.53、8.5.100、9.0.120、10.1.57 和 11.0.24，不会由 CI 下载外部文件。
+
+测试 fixture 覆盖多行/不规则 XML、属性占位符、标准/虚拟/自定义 Executor、Connector 虚拟线程、五个 Tomcat 版本、NIO/NIO2、cgroup v1/v2 祖先 pids、Manager Status 空字段、多实例拒绝、路径空格、动态采样、进程中途退出、JDK 17 `jstat` 列布局、无 Python 降级、报告权限、目标不覆盖和模拟秘密脱敏。
 
 ## 官方依据
 
 - [Tomcat 9 CATALINA_HOME / CATALINA_BASE](https://tomcat.apache.org/tomcat-9.0-doc/introduction.html)
 - [Tomcat 10.1 HTTP Connector](https://tomcat.apache.org/tomcat-10.1-doc/config/http.html)
+- [Tomcat 8.5 HTTP Connector](https://tomcat.apache.org/tomcat-8.5-doc/config/http.html)
+- [Tomcat 9 HTTP Connector](https://tomcat.apache.org/tomcat-9.0-doc/config/http.html)
 - [Tomcat Monitoring and JMX](https://tomcat.apache.org/tomcat-10.1-doc/monitoring.html)
 - [Tomcat 10.1 Migration Guide](https://tomcat.apache.org/migration-10.1.html)
 - [Linux IP sysctl](https://docs.kernel.org/networking/ip-sysctl.html)

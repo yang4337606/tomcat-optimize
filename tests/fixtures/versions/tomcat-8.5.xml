@@ -1,0 +1,9 @@
+<Server xmlns="urn:example:tomcat">
+  <Service name="Catalina">
+    <Executor name="shared"
+              maxThreads="${worker.max:-240}"
+              minSpareThreads="${worker.spare:-30}" />
+    <Connector executor="${executor.name:-shared}"
+               port="${http.port:-8080}" />
+  </Service>
+</Server>

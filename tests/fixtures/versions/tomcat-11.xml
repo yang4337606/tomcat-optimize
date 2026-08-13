@@ -1,0 +1,7 @@
+<Server>
+  <Service name="Catalina">
+    <Connector port="${port.prefix}${port.suffix:-80}"
+      protocol="org.apache.coyote.http11.Http11Nio2Protocol"
+      maxConnections="${connection.limit}" />
+  </Service>
+</Server>

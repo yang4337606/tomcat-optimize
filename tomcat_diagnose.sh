@@ -366,6 +366,40 @@ metadata collection_mode "$([[ "$SAMPLE_SECONDS" == 0 ]] && printf static || pri
 metadata sample_duration_seconds "$SAMPLE_SECONDS"
 metadata collected_at "$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
 
+OS_PRETTY_NAME=""
+if [[ -r /etc/os-release ]]; then
+    OS_PRETTY_NAME=$(awk -F= '$1 == "PRETTY_NAME" {
+        value=substr($0, index($0, "=") + 1)
+        if (value ~ /^".*"$/) value=substr(value, 2, length(value) - 2)
+        print value
+        exit
+    }' /etc/os-release 2>/dev/null || true)
+fi
+[[ -n "$OS_PRETTY_NAME" ]] && metadata os_pretty_name "$OS_PRETTY_NAME"
+KERNEL_RELEASE=$(uname -r 2>/dev/null || true)
+[[ -n "$KERNEL_RELEASE" ]] && metadata kernel_release "$KERNEL_RELEASE"
+ARCHITECTURE=$(uname -m 2>/dev/null || true)
+[[ -n "$ARCHITECTURE" ]] && metadata architecture "$ARCHITECTURE"
+
+if [[ -r "$CATALINA_HOME_REAL/lib/catalina.jar" && -n "$PYTHON_BIN" ]]; then
+    TOMCAT_VERSION=$("$PYTHON_BIN" -c '
+import pathlib, re, sys, zipfile
+try:
+    with zipfile.ZipFile(pathlib.Path(sys.argv[1])) as archive:
+        data = archive.read("org/apache/catalina/util/ServerInfo.properties").decode("latin-1", "replace")
+except Exception:
+    raise SystemExit(0)
+for key in ("server.number", "server.info"):
+    match = re.search(r"^" + re.escape(key) + r"\s*=\s*(.+)$", data, re.MULTILINE)
+    if match:
+        version = re.search(r"(?<!\d)(\d+\.\d+(?:\.\d+)?)", match.group(1))
+        if version:
+            print(version.group(1))
+            break
+' "$CATALINA_HOME_REAL/lib/catalina.jar" 2>/dev/null || true)
+    [[ -z "$TOMCAT_VERSION" ]] || metadata tomcat_version "$TOMCAT_VERSION"
+fi
+
 HOST_CPU_COUNT=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
 if [[ -z "$HOST_CPU_COUNT" && -r "$PROC_ROOT/cpuinfo" ]]; then
     HOST_CPU_COUNT=$(grep -c '^processor' "$PROC_ROOT/cpuinfo" 2>/dev/null || true)
@@ -419,6 +453,20 @@ if [[ -n "$TARGET_PID" ]]; then
             rm -f -- "$WORK_DIR/jcmd.heap_info.txt"
             warn_capability "jcmd GC.heap_info is unavailable for the target JVM"
         fi
+        if run_bounded 3 "$JCMD_BIN" "$TARGET_PID" VM.system_properties > "$WORK_DIR/jcmd.system_properties.raw" 2>/dev/null; then
+            if ! "$PYTHON_BIN" "$SCRIPT_DIR/tomcat_analyze.py" \
+                --filter-system-properties \
+                --server-xml "$CATALINA_BASE_REAL/conf/server.xml" \
+                < "$WORK_DIR/jcmd.system_properties.raw" \
+                > "$WORK_DIR/jvm_properties.tsv"; then
+                rm -f -- "$WORK_DIR/jvm_properties.tsv"
+                warn_capability "referenced JVM system properties could not be filtered"
+            fi
+            rm -f -- "$WORK_DIR/jcmd.system_properties.raw"
+        else
+            rm -f -- "$WORK_DIR/jcmd.system_properties.raw"
+            warn_capability "jcmd VM.system_properties is unavailable; unresolved Tomcat placeholders remain unknown"
+        fi
     else
         warn_capability "jcmd or timeout is unavailable; JVM runtime flags/heap details are limited"
     fi
@@ -442,8 +490,11 @@ sysctl_fact fs.file-max fs/file-max
 sysctl_fact vm.swappiness vm/swappiness
 
 CGROUP_DIR=""
+CGroup_V2_ROOT="$SYS_ROOT/fs/cgroup"
 CGroup_V1_CPU_DIR=""
 CGroup_V1_MEMORY_DIR=""
+CGroup_V1_PIDS_DIR=""
+CGroup_V1_PIDS_ROOT=""
 resolve_cgroup_v2() {
     local pid=$1 relative
     [[ -r "$PROC_ROOT/$pid/cgroup" ]] || return 1
@@ -485,8 +536,21 @@ resolve_cgroup_v1() {
                 done
                 ;;
         esac
+        case ",$controllers," in
+            *,pids,*)
+                for candidate in \
+                    "$SYS_ROOT/fs/cgroup/$controllers$relative" \
+                    "$SYS_ROOT/fs/cgroup/pids$relative"; do
+                    if [[ -d "$candidate" ]]; then
+                        CGroup_V1_PIDS_DIR=$candidate
+                        CGroup_V1_PIDS_ROOT=${candidate%"$relative"}
+                        break
+                    fi
+                done
+                ;;
+        esac
     done < "$PROC_ROOT/$pid/cgroup"
-    [[ -d "$CGroup_V1_CPU_DIR" || -d "$CGroup_V1_MEMORY_DIR" ]]
+    [[ -d "$CGroup_V1_CPU_DIR" || -d "$CGroup_V1_MEMORY_DIR" || -d "$CGroup_V1_PIDS_DIR" ]]
 }
 
 append_cgroup_v1_ancestor_limits() {
@@ -517,6 +581,17 @@ append_cgroup_v1_ancestor_limits() {
                 current=$parent
             done
             ;;
+        pids)
+            filename=pids.max
+            while [[ "$current" == "$SYS_ROOT/fs/cgroup"/* ]]; do
+                if [[ -r "$current/$filename" ]]; then
+                    tr -d '\r' < "$current/$filename" >> "$WORK_DIR/cgroup.pids.limits.tsv"
+                fi
+                parent=${current%/*}
+                [[ "$parent" != "$current" ]] || break
+                current=$parent
+            done
+            ;;
     esac
 }
 
@@ -530,6 +605,9 @@ append_cgroup_v2_ancestor_limits() {
         if [[ -r "$current/memory.max" ]]; then
             tr -d '\r' < "$current/memory.max" >> "$WORK_DIR/cgroup.memory.limits.tsv"
         fi
+        if [[ -r "$current/pids.max" ]]; then
+            tr -d '\r' < "$current/pids.max" >> "$WORK_DIR/cgroup.pids.limits.tsv"
+        fi
         [[ "$current" != "$SYS_ROOT/fs/cgroup" ]] || break
         parent=${current%/*}
         [[ "$parent" != "$current" ]] || break
@@ -540,12 +618,15 @@ append_cgroup_v2_ancestor_limits() {
 if [[ -n "$TARGET_PID" ]] && resolve_cgroup_v2 "$TARGET_PID"; then
     : > "$WORK_DIR/cgroup.cpu.limits.tsv"
     : > "$WORK_DIR/cgroup.memory.limits.tsv"
+    : > "$WORK_DIR/cgroup.pids.limits.tsv"
     append_cgroup_v2_ancestor_limits "$CGROUP_DIR"
 elif [[ -n "$TARGET_PID" ]] && resolve_cgroup_v1 "$TARGET_PID"; then
     : > "$WORK_DIR/cgroup.cpu.limits.tsv"
     : > "$WORK_DIR/cgroup.memory.limits.tsv"
+    : > "$WORK_DIR/cgroup.pids.limits.tsv"
     [[ -z "$CGroup_V1_CPU_DIR" ]] || append_cgroup_v1_ancestor_limits "$CGroup_V1_CPU_DIR" cpu
     [[ -z "$CGroup_V1_MEMORY_DIR" ]] || append_cgroup_v1_ancestor_limits "$CGroup_V1_MEMORY_DIR" memory
+    [[ -z "$CGroup_V1_PIDS_DIR" ]] || append_cgroup_v1_ancestor_limits "$CGroup_V1_PIDS_DIR" pids
 else
     warn_capability "cgroup limits are unavailable; host resources will be used when possible"
 fi
@@ -613,6 +694,48 @@ read_cgroup_key() {
     awk -v key="$key" '$1 == key {print $2; exit}' "$file"
 }
 
+collect_cgroup_pids_hierarchy() {
+    local leaf=$1 root=$2 mode=$3 current parent current_value max_value
+    local best_current="" best_limit="" local_events="" hierarchical_events="" better
+    [[ -n "$leaf" && -n "$root" && -d "$leaf" && -d "$root" ]] || return 0
+    if [[ "$mode" == v2 ]]; then
+        hierarchical_events=$(read_cgroup_key "$leaf/pids.events" max)
+        local_events=$(read_cgroup_key "$leaf/pids.events.local" max)
+    else
+        # cgroup v1 pids.events counts failures originating in this cgroup,
+        # including failures caused by an ancestor limit.
+        local_events=$(read_cgroup_key "$leaf/pids.events" max)
+    fi
+    [[ "$local_events" =~ ^[0-9]+$ ]] || local_events=""
+    [[ "$hierarchical_events" =~ ^[0-9]+$ ]] || hierarchical_events=""
+    current=$leaf
+    while [[ "$current" == "$root" || "$current" == "$root"/* ]]; do
+        current_value=""; max_value=""
+        [[ -r "$current/pids.current" ]] && current_value=$(tr -d '\r\n' < "$current/pids.current")
+        [[ -r "$current/pids.max" ]] && max_value=$(tr -d '\r\n' < "$current/pids.max")
+        if [[ "$current_value" =~ ^[0-9]+$ && "$max_value" =~ ^[0-9]+$ && "$max_value" -gt 0 ]]; then
+            better=0
+            if [[ -z "$best_limit" ]]; then
+                better=1
+            elif awk -v current="$current_value" -v limit="$max_value" \
+                -v best_current="$best_current" -v best_limit="$best_limit" \
+                'BEGIN {exit !((current / limit) > (best_current / best_limit))}'; then
+                better=1
+            fi
+            if ((better)); then
+                best_current=$current_value
+                best_limit=$max_value
+            fi
+        fi
+        [[ "$current" != "$root" ]] || break
+        parent=${current%/*}
+        [[ "$parent" != "$current" ]] || break
+        current=$parent
+    done
+    printf 'current=%s\nlimit=%s\nlocal_events=%s\nhierarchical_events=%s\n' \
+        "$best_current" "$best_limit" "$local_events" "$hierarchical_events"
+}
+
 count_fd() {
     local path=$1
     [[ -d "$path" ]] || return 0
@@ -653,7 +776,7 @@ collect_jstat_values() {
 collect_status_values() {
     local args
     [[ -n "$STATUS_URL" && -n "$PYTHON_BIN" && -n "$TIMEOUT_BIN" ]] || return 0
-    args=("$SCRIPT_DIR/tomcat_analyze.py" --fetch-status-url "$STATUS_URL")
+    args=("$SCRIPT_DIR/tomcat_analyze.py" --fetch-status-url "$STATUS_URL" --status-lines)
     if [[ -n "$STATUS_USER" ]]; then
         args+=(--status-user "$STATUS_USER" --status-password-file "$STATUS_PASSWORD_FILE")
     fi
@@ -674,17 +797,18 @@ pressure_path() {
 
 write_samples_header() {
     printf '%s\n' \
-        $'epoch\tfd_count\trss_kb\tmem_available_kb\tswap_kb\tmajflt\tproc_ticks\tsystem_ticks\tread_bytes\twrite_bytes\tcpu_psi_some_total\tmemory_psi_some_total\tmemory_psi_full_total\tio_psi_some_total\tio_psi_full_total\tconntrack_count\ttcp_out_segs\ttcp_retrans_segs\tlisten_overflows\tlisten_drops\tcgroup_throttled_usec\tcgroup_oom\tcgroup_oom_kill\theap_used_bytes\tygc\tfgc\tgct_ms\tactive_connections\tthread_busy\tthread_max\trequest_count\terror_count\tprocessing_time_ms' \
+        $'epoch\tfd_count\trss_kb\tmem_available_kb\tswap_kb\tprocess_threads\tmajflt\tproc_ticks\tsystem_ticks\tread_bytes\twrite_bytes\tcpu_psi_some_total\tmemory_psi_some_total\tmemory_psi_full_total\tio_psi_some_total\tio_psi_full_total\tconntrack_count\ttcp_out_segs\ttcp_retrans_segs\tlisten_overflows\tlisten_drops\tcgroup_throttled_usec\tcgroup_oom\tcgroup_oom_kill\tcgroup_pids_current\tcgroup_pids_constrained_current\tcgroup_pids_constrained_limit\tcgroup_pids_local_events_max\tcgroup_pids_hierarchical_events_max\theap_used_bytes\tygc\tfgc\tgct_ms\tactive_connections\tconnector_name\tthread_busy\tthread_max\trequest_count\terror_count\tprocessing_time_ms' \
         > "$WORK_DIR/samples.tsv"
 }
 
 collect_sample() {
-    local epoch fd_count rss_kb mem_available_kb swap_kb majflt proc_ticks system_ticks
+    local epoch fd_count rss_kb mem_available_kb swap_kb process_threads majflt proc_ticks system_ticks
     local read_bytes write_bytes cpu_psi memory_psi_some memory_psi_full io_psi_some io_psi_full
-    local conntrack tcp_out tcp_retrans listen_overflows listen_drops throttled_usec cgroup_oom cgroup_oom_kill active_connections
-    local ygc fgc gct_ms thread_busy thread_max request_count error_count processing_time_ms heap_used_bytes
+    local conntrack tcp_out tcp_retrans listen_overflows listen_drops throttled_usec cgroup_oom cgroup_oom_kill cgroup_pids_current cgroup_pids_constrained_current cgroup_pids_constrained_limit cgroup_pids_local_events cgroup_pids_hierarchical_events active_connections
+    local ygc fgc gct_ms connector_name thread_busy thread_max request_count error_count processing_time_ms heap_used_bytes status_line status_key status_value
+    local pids_line pids_key pids_value
     epoch=$(date +%s)
-    fd_count=""; rss_kb=""; swap_kb=""; majflt=""; proc_ticks=""; read_bytes=""; write_bytes=""; active_connections=""
+    fd_count=""; rss_kb=""; swap_kb=""; process_threads=""; majflt=""; proc_ticks=""; read_bytes=""; write_bytes=""; active_connections=""
     if [[ -n "$TARGET_PID" ]]; then
         [[ -d "$PROC_ROOT/$TARGET_PID" ]] || return 3
         current_starttime=$(read_process_starttime "$PROC_ROOT/$TARGET_PID/stat")
@@ -694,6 +818,7 @@ collect_sample() {
         fd_count=$(count_fd "$PROC_ROOT/$TARGET_PID/fd")
         rss_kb=$(read_status_kb VmRSS "$PROC_ROOT/$TARGET_PID/status")
         swap_kb=$(read_status_kb VmSwap "$PROC_ROOT/$TARGET_PID/status")
+        process_threads=$(read_status_kb Threads "$PROC_ROOT/$TARGET_PID/status")
         IFS=$'\t' read -r majflt proc_ticks < <(read_process_stat_values "$PROC_ROOT/$TARGET_PID/stat")
         IFS=$'\t' read -r read_bytes write_bytes < <(read_process_io "$PROC_ROOT/$TARGET_PID/io")
         active_connections=$(count_pid_connections "$TARGET_PID")
@@ -711,21 +836,59 @@ collect_sample() {
     tcp_retrans=$(read_protocol_counter "$PROC_ROOT/net/snmp" Tcp RetransSegs)
     listen_overflows=$(read_protocol_counter "$PROC_ROOT/net/netstat" TcpExt ListenOverflows)
     listen_drops=$(read_protocol_counter "$PROC_ROOT/net/netstat" TcpExt ListenDrops)
-    throttled_usec=""; cgroup_oom=""; cgroup_oom_kill=""
+    throttled_usec=""; cgroup_oom=""; cgroup_oom_kill=""; cgroup_pids_current=""; cgroup_pids_constrained_current=""; cgroup_pids_constrained_limit=""; cgroup_pids_local_events=""; cgroup_pids_hierarchical_events=""
     if [[ -n "$CGROUP_DIR" ]]; then
         throttled_usec=$(read_cgroup_key "$CGROUP_DIR/cpu.stat" throttled_usec)
         cgroup_oom=$(read_cgroup_key "$CGROUP_DIR/memory.events" oom)
         cgroup_oom_kill=$(read_cgroup_key "$CGROUP_DIR/memory.events" oom_kill)
+        [[ -r "$CGROUP_DIR/pids.current" ]] && cgroup_pids_current=$(tr -d '\r\n' < "$CGROUP_DIR/pids.current")
+        while IFS= read -r pids_line; do
+            [[ "$pids_line" == *=* ]] || continue
+            pids_key=${pids_line%%=*}
+            pids_value=${pids_line#*=}
+            case "$pids_key" in
+                current) cgroup_pids_constrained_current=$pids_value ;;
+                limit) cgroup_pids_constrained_limit=$pids_value ;;
+                local_events) cgroup_pids_local_events=$pids_value ;;
+                hierarchical_events) cgroup_pids_hierarchical_events=$pids_value ;;
+            esac
+        done < <(collect_cgroup_pids_hierarchy "$CGROUP_DIR" "$CGroup_V2_ROOT" v2)
+    elif [[ -n "$CGroup_V1_PIDS_DIR" ]]; then
+        [[ -r "$CGroup_V1_PIDS_DIR/pids.current" ]] && cgroup_pids_current=$(tr -d '\r\n' < "$CGroup_V1_PIDS_DIR/pids.current")
+        while IFS= read -r pids_line; do
+            [[ "$pids_line" == *=* ]] || continue
+            pids_key=${pids_line%%=*}
+            pids_value=${pids_line#*=}
+            case "$pids_key" in
+                current) cgroup_pids_constrained_current=$pids_value ;;
+                limit) cgroup_pids_constrained_limit=$pids_value ;;
+                local_events) cgroup_pids_local_events=$pids_value ;;
+                hierarchical_events) cgroup_pids_hierarchical_events=$pids_value ;;
+            esac
+        done < <(collect_cgroup_pids_hierarchy "$CGroup_V1_PIDS_DIR" "$CGroup_V1_PIDS_ROOT" v1)
     fi
     ygc=""; fgc=""; gct_ms=""
     IFS=$'\t' read -r ygc fgc gct_ms < <(collect_jstat_values "$TARGET_PID")
-    thread_busy=""; thread_max=""; request_count=""; error_count=""; processing_time_ms=""; heap_used_bytes=""
-    IFS=$'\t' read -r _ thread_busy thread_max request_count error_count processing_time_ms heap_used_bytes < <(collect_status_values)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$epoch" "$fd_count" "$rss_kb" "$mem_available_kb" "$swap_kb" "$majflt" "$proc_ticks" "$system_ticks" \
+    connector_name=""; thread_busy=""; thread_max=""; request_count=""; error_count=""; processing_time_ms=""; heap_used_bytes=""
+    while IFS= read -r status_line; do
+        [[ "$status_line" == *=* ]] || continue
+        status_key=${status_line%%=*}
+        status_value=${status_line#*=}
+        case "$status_key" in
+            connector_name) connector_name=$status_value ;;
+            thread_busy) thread_busy=$status_value ;;
+            thread_max) thread_max=$status_value ;;
+            request_count) request_count=$status_value ;;
+            error_count) error_count=$status_value ;;
+            processing_time_ms) processing_time_ms=$status_value ;;
+            heap_used_bytes) heap_used_bytes=$status_value ;;
+        esac
+    done < <(collect_status_values)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$epoch" "$fd_count" "$rss_kb" "$mem_available_kb" "$swap_kb" "$process_threads" "$majflt" "$proc_ticks" "$system_ticks" \
         "$read_bytes" "$write_bytes" "$cpu_psi" "$memory_psi_some" "$memory_psi_full" "$io_psi_some" "$io_psi_full" \
-        "$conntrack" "$tcp_out" "$tcp_retrans" "$listen_overflows" "$listen_drops" "$throttled_usec" "$cgroup_oom" "$cgroup_oom_kill" \
-        "$heap_used_bytes" "$ygc" "$fgc" "$gct_ms" "$active_connections" "$thread_busy" "$thread_max" "$request_count" "$error_count" "$processing_time_ms" >> "$WORK_DIR/samples.tsv"
+        "$conntrack" "$tcp_out" "$tcp_retrans" "$listen_overflows" "$listen_drops" "$throttled_usec" "$cgroup_oom" "$cgroup_oom_kill" "$cgroup_pids_current" "$cgroup_pids_constrained_current" "$cgroup_pids_constrained_limit" "$cgroup_pids_local_events" "$cgroup_pids_hierarchical_events" \
+        "$heap_used_bytes" "$ygc" "$fgc" "$gct_ms" "$active_connections" "$connector_name" "$thread_busy" "$thread_max" "$request_count" "$error_count" "$processing_time_ms" >> "$WORK_DIR/samples.tsv"
 }
 
 write_samples_header
@@ -779,6 +942,9 @@ write_fallback_report() {
         printf 'CATALINA_HOME: %s\n' "$CATALINA_HOME_REAL"
         printf 'CATALINA_BASE: %s\n' "$CATALINA_BASE_REAL"
         printf 'PID: %s\n' "${TARGET_PID:-not-running}"
+        [[ -z "$OS_PRETTY_NAME" ]] || printf 'OS: %s\n' "$OS_PRETTY_NAME"
+        [[ -z "$KERNEL_RELEASE" ]] || printf 'Kernel: %s\n' "$KERNEL_RELEASE"
+        [[ -z "$ARCHITECTURE" ]] || printf 'Architecture: %s\n' "$ARCHITECTURE"
         printf '\nInstall Python 3.8+ and run again for evidence-based recommendations.\n\n'
         printf 'READ-ONLY: no system, JVM, or Tomcat settings were changed\n'
     } > "$OUTPUT"

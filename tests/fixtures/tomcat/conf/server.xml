@@ -6,7 +6,7 @@
         executor="shared"
         port="18080"
         protocol="org.apache.coyote.http11.Http11NioProtocol"
-        maxConnections="3000"
+        maxConnections="${connection.limit:-3000}"
         acceptCount="5000"
         keystorePass="fixture-secret" />
   </Service>

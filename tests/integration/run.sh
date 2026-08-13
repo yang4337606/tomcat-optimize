@@ -48,7 +48,7 @@ make_fake_roots() {
         "-Dcatalina.base=$catalina_base" \
         org.apache.catalina.startup.Bootstrap > "$proc_root/$pid/cmdline"
     printf 'Name:\tjava\nVmRSS:\t3145728 kB\nVmSwap:\t65536 kB\nThreads:\t150\n' > "$proc_root/$pid/status"
-    printf 'Max open files            4096                 8192                 files\n' > "$proc_root/$pid/limits"
+    printf 'Max open files            4096                 8192                 files\nMax processes             4096                 8192                 processes\n' > "$proc_root/$pid/limits"
     printf 'rchar: 100\nwchar: 200\nread_bytes: 1000\nwrite_bytes: 4000\n' > "$proc_root/$pid/io"
     printf '%s (java worker) S 1 1 1 0 -1 0 10 0 4 0 100 50 0 0 20 0 100 0 1000 0 0\n' "$pid" > "$proc_root/$pid/stat"
     touch "$proc_root/$pid/fd/1" "$proc_root/$pid/fd/2" "$proc_root/$pid/fd/3"
@@ -68,6 +68,9 @@ make_fake_roots() {
     printf '%s\n' "$((4 * 1024 * 1024 * 1024))" > "$sys_root/fs/cgroup/demo/memory.max"
     printf 'usage_usec 100000\nthrottled_usec 500\nnr_throttled 2\n' > "$sys_root/fs/cgroup/demo/cpu.stat"
     printf 'oom 0\noom_kill 0\n' > "$sys_root/fs/cgroup/demo/memory.events"
+    printf '512\n' > "$sys_root/fs/cgroup/demo/pids.max"
+    printf '180\n' > "$sys_root/fs/cgroup/demo/pids.current"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/demo/pids.events"
 }
 
 test_help_and_validation() {
@@ -117,6 +120,9 @@ test_static_report_is_private_read_only_and_secret_free() {
     report_mode=$(stat -c '%a' "$report")
     [[ "$report_mode" == 600 ]] || fail "report mode is $report_mode, expected 0600"
     assert_contains 'READ-ONLY' "$report"
+    assert_contains 'os_pretty_name:' "$report"
+    assert_contains 'kernel_release:' "$report"
+    assert_contains 'architecture:' "$report"
     assert_contains 'OS-BACKLOG-001' "$report"
     assert_contains '5,000' "$report"
     assert_contains '有效内存=2.00 GiB' "$report"
@@ -318,7 +324,140 @@ test_jvm_probes_handle_modern_jstat_columns_without_leaking_flags() {
 
     assert_contains '[CONFIRMED][HIGH][HIGH confidence] JVM-GC-001' "$report"
     grep -Eq 'Full GC .*=2' "$report" || fail 'Full GC delta is not 2'
+    assert_contains 'maxConnections=4,096[property:connection.limit]' "$report"
+    assert_contains 'OS-THREAD-LIMIT-001' "$report"
     assert_not_contains 'jcmd-secret' "$report"
+    assert_not_contains 'system-property-secret' "$report"
+    assert_not_contains 'system-property-token' "$report"
+}
+
+test_status_empty_fields_do_not_shift_columns() {
+    printf 'running Manager Status empty-field test\n'
+    local proc_root="$TEST_ROOT/proc-status" sys_root="$TEST_ROOT/sys-status" pid=5551
+    local catalina_base="$TEST_ROOT/status-base"
+    local fake_python="$REPO_ROOT/tests/fixtures/bin/fake_python_status.sh"
+    local real_python report_no_threads report_no_request
+    real_python=$(command -v python3)
+    report_no_threads="$TEST_ROOT/status-no-threads.txt"
+    report_no_request="$TEST_ROOT/status-no-request.txt"
+    mkdir -p "$catalina_base/conf"
+    cp "$FIXTURE_TOMCAT/conf/server.xml" "$catalina_base/conf/server.xml"
+    make_fake_roots "$proc_root" "$sys_root" "$pid" "$FIXTURE_TOMCAT" "$catalina_base"
+    chmod +x "$fake_python"
+
+    TOMCAT_DIAG_TESTING=1 TOMCAT_DIAG_PROC_ROOT="$proc_root" \
+    TOMCAT_DIAG_SYS_ROOT="$sys_root" TOMCAT_DIAG_PYTHON="$fake_python" \
+    TOMCAT_DIAG_REAL_PYTHON="$real_python" TOMCAT_DIAG_FAKE_STATUS_MODE=no-threads \
+    "$SCRIPT" --catalina-home "$FIXTURE_TOMCAT" --catalina-base "$catalina_base" \
+        --pid "$pid" --status-url http://127.0.0.1/unused --output "$report_no_threads"
+
+    assert_contains '缺少 Tomcat 运行态 currentThreadsBusy' "$report_no_threads"
+    if grep -Fq 'busy/maxThreads 峰值' "$report_no_threads"; then
+        fail 'request counters shifted into empty thread fields'
+    fi
+
+    TOMCAT_DIAG_TESTING=1 TOMCAT_DIAG_PROC_ROOT="$proc_root" \
+    TOMCAT_DIAG_SYS_ROOT="$sys_root" TOMCAT_DIAG_SAMPLE_INTERVAL=0.01 \
+    TOMCAT_DIAG_PYTHON="$fake_python" TOMCAT_DIAG_REAL_PYTHON="$real_python" \
+    TOMCAT_DIAG_FAKE_STATUS_MODE=no-request \
+    "$SCRIPT" --catalina-home "$FIXTURE_TOMCAT" --catalina-base "$catalina_base" \
+        --pid "$pid" --sample 10 --status-url http://127.0.0.1/unused \
+        --output "$report_no_request"
+
+    assert_contains 'busy/maxThreads 峰值=50.0%' "$report_no_request"
+    if grep -Fq '请求增量=' "$report_no_request"; then
+        fail 'heap usage shifted into empty request fields'
+    fi
+}
+
+test_cgroup_v2_ancestor_pids_are_sampled_as_a_pair() {
+    printf 'running cgroup-v2 ancestor pids test\n'
+    local proc_root="$TEST_ROOT/proc-cgv2-pids" sys_root="$TEST_ROOT/sys-cgv2-pids" pid=5571
+    local catalina_base="$TEST_ROOT/cgv2-pids-base" report="$TEST_ROOT/cgroup-v2-pids.txt"
+    mkdir -p "$catalina_base/conf"
+    cp "$FIXTURE_TOMCAT/conf/server.xml" "$catalina_base/conf/server.xml"
+    make_fake_roots "$proc_root" "$sys_root" "$pid" "$FIXTURE_TOMCAT" "$catalina_base"
+    printf '10\n' > "$sys_root/fs/cgroup/demo/pids.current"
+    printf '512\n' > "$sys_root/fs/cgroup/demo/pids.max"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/demo/pids.events"
+    printf '95\n' > "$sys_root/fs/cgroup/pids.current"
+    printf '100\n' > "$sys_root/fs/cgroup/pids.max"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/pids.events"
+
+    TOMCAT_DIAG_TESTING=1 TOMCAT_DIAG_PROC_ROOT="$proc_root" \
+    TOMCAT_DIAG_SYS_ROOT="$sys_root" "$SCRIPT" \
+        --catalina-home "$FIXTURE_TOMCAT" --catalina-base "$catalina_base" \
+        --pid "$pid" --output "$report"
+
+    assert_contains '[CONFIRMED][HIGH][HIGH confidence] OS-THREAD-LIMIT-001' "$report"
+    assert_contains '95/100' "$report"
+    if grep -Fq '10/100' "$report"; then
+        fail 'leaf pids.current was paired with an ancestor pids.max'
+    fi
+}
+
+test_cgroup_v2_ancestor_events_do_not_confirm_tomcat_pressure() {
+    printf 'running cgroup-v2 ancestor event attribution test\n'
+    local proc_root="$TEST_ROOT/proc-cgv2-events" sys_root="$TEST_ROOT/sys-cgv2-events" pid=5581
+    local catalina_base="$TEST_ROOT/cgv2-events-base" report="$TEST_ROOT/cgroup-v2-events.txt"
+    local marker="$TEST_ROOT/cgv2-events-first-sample.marker" updater_pid
+    mkdir -p "$catalina_base/conf"
+    cp "$FIXTURE_TOMCAT/conf/server.xml" "$catalina_base/conf/server.xml"
+    make_fake_roots "$proc_root" "$sys_root" "$pid" "$FIXTURE_TOMCAT" "$catalina_base"
+    printf '10\n' > "$sys_root/fs/cgroup/demo/pids.current"
+    printf '512\n' > "$sys_root/fs/cgroup/demo/pids.max"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/demo/pids.events"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/demo/pids.events.local"
+    printf '20\n' > "$sys_root/fs/cgroup/pids.current"
+    printf '1000\n' > "$sys_root/fs/cgroup/pids.max"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/pids.events"
+    (
+        while [[ ! -e "$marker" ]]; do
+            sleep 0.01
+        done
+        printf 'max 7\n' > "$sys_root/fs/cgroup/pids.events"
+    ) &
+    updater_pid=$!
+
+    TOMCAT_DIAG_TESTING=1 TOMCAT_DIAG_PROC_ROOT="$proc_root" \
+    TOMCAT_DIAG_SYS_ROOT="$sys_root" TOMCAT_DIAG_SAMPLE_INTERVAL=0.05 \
+    TOMCAT_DIAG_SAMPLE_MARKER="$marker" "$SCRIPT" \
+        --catalina-home "$FIXTURE_TOMCAT" --catalina-base "$catalina_base" \
+        --pid "$pid" --sample 10 --output "$report"
+    wait "$updater_pid"
+
+    assert_contains '[OK][INFO][MEDIUM confidence] OS-THREAD-LIMIT-001' "$report"
+    assert_not_contains '层级 pids.events 增量=7' "$report"
+}
+
+test_cgroup_v2_unattributed_leaf_event_is_only_suspected() {
+    printf 'running cgroup-v2 unattributed leaf event test\n'
+    local proc_root="$TEST_ROOT/proc-cgv2-leaf-event" sys_root="$TEST_ROOT/sys-cgv2-leaf-event" pid=5591
+    local catalina_base="$TEST_ROOT/cgv2-leaf-event-base" report="$TEST_ROOT/cgroup-v2-leaf-event.txt"
+    local marker="$TEST_ROOT/cgv2-leaf-event-first-sample.marker" updater_pid
+    mkdir -p "$catalina_base/conf"
+    cp "$FIXTURE_TOMCAT/conf/server.xml" "$catalina_base/conf/server.xml"
+    make_fake_roots "$proc_root" "$sys_root" "$pid" "$FIXTURE_TOMCAT" "$catalina_base"
+    printf '10\n' > "$sys_root/fs/cgroup/demo/pids.current"
+    printf '512\n' > "$sys_root/fs/cgroup/demo/pids.max"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/demo/pids.events"
+    (
+        while [[ ! -e "$marker" ]]; do
+            sleep 0.01
+        done
+        printf 'max 1\n' > "$sys_root/fs/cgroup/demo/pids.events"
+    ) &
+    updater_pid=$!
+
+    TOMCAT_DIAG_TESTING=1 TOMCAT_DIAG_PROC_ROOT="$proc_root" \
+    TOMCAT_DIAG_SYS_ROOT="$sys_root" TOMCAT_DIAG_SAMPLE_INTERVAL=0.05 \
+    TOMCAT_DIAG_SAMPLE_MARKER="$marker" "$SCRIPT" \
+        --catalina-home "$FIXTURE_TOMCAT" --catalina-base "$catalina_base" \
+        --pid "$pid" --sample 10 --output "$report"
+    wait "$updater_pid"
+
+    assert_contains '[SUSPECTED][MEDIUM][MEDIUM confidence] OS-THREAD-LIMIT-001' "$report"
+    assert_contains '不可归因 Tomcat' "$report"
 }
 
 test_cgroup_v1_combined_cpu_controller_is_collected() {
@@ -328,14 +467,21 @@ test_cgroup_v1_combined_cpu_controller_is_collected() {
     mkdir -p "$catalina_base/conf"
     cp "$FIXTURE_TOMCAT/conf/server.xml" "$catalina_base/conf/server.xml"
     make_fake_roots "$proc_root" "$sys_root" "$pid" "$FIXTURE_TOMCAT" "$catalina_base"
-    printf '2:cpu,cpuacct:/demo\n3:memory:/demo\n' > "$proc_root/$pid/cgroup"
-    mkdir -p "$sys_root/fs/cgroup/cpu,cpuacct/demo" "$sys_root/fs/cgroup/memory/demo"
+    printf '2:cpu,cpuacct:/demo\n3:memory:/demo\n4:pids:/demo\n' > "$proc_root/$pid/cgroup"
+    mkdir -p "$sys_root/fs/cgroup/cpu,cpuacct/demo" "$sys_root/fs/cgroup/memory/demo" \
+        "$sys_root/fs/cgroup/pids/demo"
     printf '150000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.cfs_quota_us"
     printf '100000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.cfs_period_us"
     printf '%s\n' "$((2 * 1024 * 1024 * 1024))" > "$sys_root/fs/cgroup/memory/demo/memory.limit_in_bytes"
     printf '100000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us"
     printf '100000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us"
     printf '%s\n' "$((1 * 1024 * 1024 * 1024))" > "$sys_root/fs/cgroup/memory/memory.limit_in_bytes"
+    printf '512\n' > "$sys_root/fs/cgroup/pids/demo/pids.max"
+    printf '10\n' > "$sys_root/fs/cgroup/pids/demo/pids.current"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/pids/demo/pids.events"
+    printf '100\n' > "$sys_root/fs/cgroup/pids/pids.max"
+    printf '95\n' > "$sys_root/fs/cgroup/pids/pids.current"
+    printf 'max 0\n' > "$sys_root/fs/cgroup/pids/pids.events"
 
     TOMCAT_DIAG_TESTING=1 TOMCAT_DIAG_PROC_ROOT="$proc_root" \
     TOMCAT_DIAG_SYS_ROOT="$sys_root" "$SCRIPT" \
@@ -344,6 +490,7 @@ test_cgroup_v1_combined_cpu_controller_is_collected() {
 
     assert_contains '有效内存=1.00 GiB' "$report"
     assert_contains 'Xmx=3.00 GiB' "$report"
+    assert_contains '95/100' "$report"
 }
 
 test_legacy_entrypoint_forwards_to_read_only_cli() {
@@ -365,6 +512,10 @@ if [[ "${TOMCAT_DIAG_TEST_CASE:-all}" == all ]]; then
     test_pid_reuse_during_sampling_is_detected
     test_missing_python_produces_explicit_fallback
     test_jvm_probes_handle_modern_jstat_columns_without_leaking_flags
+    test_status_empty_fields_do_not_shift_columns
+    test_cgroup_v2_ancestor_pids_are_sampled_as_a_pair
+    test_cgroup_v2_ancestor_events_do_not_confirm_tomcat_pressure
+    test_cgroup_v2_unattributed_leaf_event_is_only_suspected
     test_cgroup_v1_combined_cpu_controller_is_collected
     test_legacy_entrypoint_forwards_to_read_only_cli
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == jvm ]]; then
@@ -375,6 +526,8 @@ elif [[ "$TOMCAT_DIAG_TEST_CASE" == pid-reuse ]]; then
     test_pid_reuse_during_sampling_is_detected
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == cgroup-v1 ]]; then
     test_cgroup_v1_combined_cpu_controller_is_collected
+elif [[ "$TOMCAT_DIAG_TEST_CASE" == no-python ]]; then
+    test_missing_python_produces_explicit_fallback
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == unverifiable-pid ]]; then
     test_explicit_pid_without_instance_properties_is_rejected
 elif [[ "$TOMCAT_DIAG_TEST_CASE" == non-tomcat-java ]]; then

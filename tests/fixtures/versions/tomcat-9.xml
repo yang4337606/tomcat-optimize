@@ -1,0 +1,8 @@
+<Server>
+  <Service name="Catalina">
+    <!-- Explicit spelling still allows Tomcat 9 to select NIO or APR. -->
+    <Connector port = "8080"
+               protocol = "HTTP/1.1"
+               acceptCount = "${queue.depth:-256}" />
+  </Service>
+</Server>
