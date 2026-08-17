@@ -571,9 +571,9 @@ class RawCgroupTests(RawBundleFixtureMixin, unittest.TestCase):
                 ("v1/pids/001-parent/pids.max", "100\n"),
             ):
                 self.write(root, f"static/cgroup/{path}", payload)
-            for index, epoch, leaf_current, parent_current, events, throttle in (
-                (0, 1786597200, 40, 90, 2, 1_000_000),
-                (1, 1786597210, 50, 95, 3, 3_000_000),
+            for index, epoch, leaf_current, parent_current, events, throttle, failcnt, oom_kill in (
+                (0, 1786597200, 40, 90, 2, 1_000_000, 7, 0),
+                (1, 1786597210, 50, 95, 3, 3_000_000, 9, 1),
             ):
                 prefix = f"samples/{index:06d}"
                 self.write(root, f"{prefix}/epoch.txt", f"{epoch}\n")
@@ -599,6 +599,16 @@ class RawCgroupTests(RawBundleFixtureMixin, unittest.TestCase):
                     f"{prefix}/cgroup/v1/cpu/000-leaf/cpu.stat",
                     f"throttled_time {throttle}\n",
                 )
+                self.write(
+                    root,
+                    f"{prefix}/cgroup/v1/memory/000-leaf/memory.failcnt",
+                    f"{failcnt}\n",
+                )
+                self.write(
+                    root,
+                    f"{prefix}/cgroup/v1/memory/000-leaf/memory.oom_control",
+                    f"oom_kill_disable 0\nunder_oom 0\noom_kill {oom_kill}\n",
+                )
 
             snapshot = load_raw_snapshot(root)
 
@@ -610,6 +620,13 @@ class RawCgroupTests(RawBundleFixtureMixin, unittest.TestCase):
         self.assertEqual(snapshot.cgroup_pids_events_delta, 1)
         self.assertIsNone(snapshot.cgroup_pids_hierarchical_events_delta)
         self.assertEqual(snapshot.cgroup_throttled_usec_delta, 2000)
+        self.assertEqual(snapshot.cgroup_memory_limit_fail_delta, 2)
+        self.assertEqual(snapshot.cgroup_oom_kill_delta, 1)
+        memory_finding = {item.id: item for item in evaluate(snapshot)}["OS-MEM-001"]
+        self.assertEqual(
+            (memory_finding.status, memory_finding.confidence),
+            ("CONFIRMED", "HIGH"),
+        )
 
 
 class RawDynamicInputTests(RawBundleFixtureMixin, unittest.TestCase):

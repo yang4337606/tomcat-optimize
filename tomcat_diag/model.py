@@ -130,6 +130,7 @@ class Snapshot:
     major_fault_delta: Optional[int] = None
     cgroup_oom_delta: Optional[int] = None
     cgroup_oom_kill_delta: Optional[int] = None
+    cgroup_memory_limit_fail_delta: Optional[int] = None
     memory_psi_some_delta_us: Optional[int] = None
     memory_psi_full_delta_us: Optional[int] = None
 

@@ -20,6 +20,7 @@ from .input import (
     _parse_limit_pair,
     _parse_limits,
     _parse_jvm_flags,
+    _paired_thread_samples,
     _process_cpu_samples,
     _string_values,
     _values,
@@ -349,7 +350,7 @@ def _delta_float(rows: List[Dict[str, str]], key: str) -> Optional[float]:
         return None
     first = _as_float(rows[0].get(key))
     last = _as_float(rows[-1].get(key))
-    if first is None or last is None or last < first:
+    if first is None or last is None or first < 0 or last < first:
         return None
     return last - first
 
@@ -398,12 +399,24 @@ def _sample_cgroup_values(
             (row for row in memory_rows if int(row["level"]) == 0),
             memory_rows[0],
         )
-        events = _key_value_lines(
-            _read_text(sample / "cgroup" / leaf["path"] / "memory.events")
-        )
-        for source, target in (("oom", "cgroup_oom"), ("oom_kill", "cgroup_oom_kill")):
-            if source in events:
-                values[target] = str(events[source])
+        memory_base = sample / "cgroup" / leaf["path"]
+        if leaf["version"] == "v2":
+            events = _key_value_lines(_read_text(memory_base / "memory.events"))
+            for source, target in (
+                ("oom", "cgroup_oom"),
+                ("oom_kill", "cgroup_oom_kill"),
+            ):
+                if source in events:
+                    values[target] = str(events[source])
+        else:
+            fail_count = _as_int(_one_line(memory_base / "memory.failcnt"))
+            if fail_count is not None and fail_count >= 0:
+                values["cgroup_memory_limit_fail"] = str(fail_count)
+            oom_control = _key_value_lines(
+                _read_text(memory_base / "memory.oom_control")
+            )
+            if "oom_kill" in oom_control:
+                values["cgroup_oom_kill"] = str(oom_control["oom_kill"])
 
     pids_rows = _controller_rows(layout, "pids")
     best_pair: Optional[Tuple[int, int, float]] = None
@@ -660,6 +673,7 @@ def load_raw_snapshot(root: Path) -> Snapshot:
     samples = _sample_directories(root)
     rows = [_sample_row(root, sample, layout) for sample in samples]
     epochs = _float_values(rows, "epoch")
+    thread_busy_samples, thread_max_samples = _paired_thread_samples(rows)
     (
         constrained_pids_current,
         constrained_pids_limit,
@@ -702,8 +716,8 @@ def load_raw_snapshot(root: Path) -> Snapshot:
         active_connections_peak=max(
             _values(rows, "active_connections"), default=None
         ),
-        thread_busy_samples=_values(rows, "thread_busy"),
-        thread_max_samples=_values(rows, "thread_max"),
+        thread_busy_samples=thread_busy_samples,
+        thread_max_samples=thread_max_samples,
         runtime_connector_names=_string_values(rows, "connector_name"),
         request_count_delta=_delta(rows, "request_count"),
         error_count_delta=_delta(rows, "error_count"),
@@ -724,6 +738,7 @@ def load_raw_snapshot(root: Path) -> Snapshot:
         major_fault_delta=_delta(rows, "majflt"),
         cgroup_oom_delta=_delta(rows, "cgroup_oom"),
         cgroup_oom_kill_delta=_delta(rows, "cgroup_oom_kill"),
+        cgroup_memory_limit_fail_delta=_delta(rows, "cgroup_memory_limit_fail"),
         memory_psi_some_delta_us=_delta(rows, "memory_psi_some_total"),
         memory_psi_full_delta_us=_delta(rows, "memory_psi_full_total"),
         effective_cpu_cores=effective_cpu,

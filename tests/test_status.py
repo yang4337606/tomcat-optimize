@@ -46,6 +46,50 @@ class StatusTests(unittest.TestCase):
         self.assertIsNone(sample.thread_max)
         self.assertEqual(sample.warnings, ["connector bad has invalid thread metrics"])
 
+    def test_oversized_numeric_attributes_are_ignored_without_bigint_conversion(self):
+        oversized = b"9" * 10_000
+        sample = parse_status_xml(
+            b'<status><connector name="bad"><threadInfo maxThreads="'
+            + oversized
+            + b'" currentThreadsBusy="1" /></connector></status>'
+        )
+
+        self.assertIsNone(sample.thread_busy)
+        self.assertIsNone(sample.thread_max)
+        self.assertEqual(sample.warnings, ["connector bad has invalid thread metrics"])
+
+    def test_negative_status_metrics_are_not_evidence(self):
+        sample = parse_status_xml(
+            b'<status><jvm><memory total="-1" free="-2" /></jvm>'
+            b'<connector name="bad"><threadInfo maxThreads="10" currentThreadsBusy="-1" />'
+            b'<requestInfo requestCount="-3" errorCount="-2" processingTime="-1" />'
+            b'</connector></status>'
+        )
+
+        self.assertIsNone(sample.thread_busy)
+        self.assertIsNone(sample.thread_max)
+        self.assertIsNone(sample.request_count)
+        self.assertIsNone(sample.error_count)
+        self.assertIsNone(sample.processing_time_ms)
+        self.assertIsNone(sample.heap_used_bytes)
+        self.assertEqual(
+            sample.warnings,
+            [
+                "status memory metrics are invalid",
+                "connector bad has invalid thread metrics",
+                "connector bad has invalid request metrics",
+            ],
+        )
+
+    def test_busy_above_runtime_max_is_kept_as_saturation_evidence(self):
+        sample = parse_status_xml(
+            b'<status><connector name="dynamic"><threadInfo maxThreads="10" '
+            b'currentThreadsBusy="11" /></connector></status>'
+        )
+
+        self.assertEqual((sample.thread_busy, sample.thread_max), (11, 10))
+        self.assertEqual(sample.warnings, [])
+
     def test_line_record_preserves_leading_internal_and_trailing_empty_fields(self):
         leading_and_trailing = parse_status_xml(
             b'<status><connector name="no-threads"><requestInfo requestCount="123" errorCount="4" processingTime="567" /></connector></status>'

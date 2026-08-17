@@ -592,6 +592,36 @@ collect_manager_status() {
     record_probe_status manager-status ok
 }
 
+collect_fd_names() {
+    local source=$1 destination=$2 temporary size
+    local -a pipeline_status
+    temporary="$destination.tmp.$$"
+    if [[ ! -d "$source" ]]; then
+        record_probe_status target-fd unavailable
+        record_capability "target FD directory could not be enumerated"
+        return 1
+    fi
+    find "$source" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | \
+        head -c "$((MAX_FACT_BYTES + 1))" > "$temporary"
+    pipeline_status=("${PIPESTATUS[@]}")
+    size=$(wc -c < "$temporary" 2>/dev/null || printf '%s' 0)
+    if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > MAX_FACT_BYTES)); then
+        rm -f -- "$temporary"
+        record_probe_status target-fd oversized
+        record_capability "target FD enumeration exceeded the output size limit"
+        return 1
+    fi
+    if ((pipeline_status[0] != 0 || pipeline_status[1] != 0)); then
+        rm -f -- "$temporary"
+        record_probe_status target-fd unavailable
+        record_capability "target FD directory could not be enumerated"
+        return 1
+    fi
+    chmod 600 "$temporary" 2>/dev/null || true
+    mv -- "$temporary" "$destination"
+    record_probe_status target-fd ok
+}
+
 prepare_status_curl_config
 
 copy_fact os-release "$ETC_ROOT/os-release" static/host/os-release
@@ -643,17 +673,88 @@ add_cgroup_layout() {
     CGROUP_RELATIVES+=("$4")
 }
 
+map_cgroup_mount_point() {
+    local mount_point=$1
+    case "$mount_point" in
+        /sys/*) printf '%s%s\n' "$SYS_ROOT" "${mount_point#/sys}" ;;
+        *) printf '%s\n' "$mount_point" ;;
+    esac
+}
+
+cgroup_path_below_mount() {
+    local mount_root=${1%/} cgroup_path=$2 relative
+    [[ -n "$mount_root" ]] || mount_root=/
+    [[ "$mount_root" == /* && "$cgroup_path" == /* ]] || return 1
+    case "/${cgroup_path#/}/" in
+        */../*|*/./*) return 1 ;;
+    esac
+    if [[ "$mount_root" == / ]]; then
+        relative=$cgroup_path
+    elif [[ "$cgroup_path" == "$mount_root" ]]; then
+        relative=/
+    elif [[ "$cgroup_path" == "$mount_root"/* ]]; then
+        relative=${cgroup_path#"$mount_root"}
+    else
+        # In a cgroup namespace /proc/<pid>/cgroup is already relative to the
+        # namespace root exposed at the mount point.
+        relative=$cgroup_path
+    fi
+    case "/${relative#/}/" in
+        */../*|*/./*) return 1 ;;
+    esac
+    printf '%s\n' "$relative"
+}
+
+v2_mount_details() {
+    local line separator_index mount_root mount_point fs_type field_index
+    local -a fields
+    [[ -r "$PROC_ROOT/$TARGET_PID/mountinfo" ]] || return 1
+    while IFS= read -r line; do
+        read -r -a fields <<< "$line"
+        separator_index=-1
+        for ((field_index = 0; field_index < ${#fields[@]}; field_index++)); do
+            if [[ "${fields[$field_index]}" == - ]]; then
+                separator_index=$field_index
+                break
+            fi
+        done
+        ((separator_index >= 0 && separator_index + 3 < ${#fields[@]})) || continue
+        mount_root=${fields[3]}
+        mount_point=${fields[4]}
+        fs_type=${fields[$((separator_index + 1))]}
+        [[ "$fs_type" == cgroup2 ]] || continue
+        printf '%s\t%s\n' "$(map_cgroup_mount_point "$mount_point")" "$mount_root"
+    done < "$PROC_ROOT/$TARGET_PID/mountinfo"
+}
+
 discover_cgroup_v2() {
-    local line path leaf current parent level=0 label relative
+    local line path mount mount_root mounted_relative leaf current parent
+    local level=0 label relative saw_mount=0
     [[ -n "$TARGET_PID" && -r "$PROC_ROOT/$TARGET_PID/cgroup" ]] || return 1
     line=$(grep -m1 '^0::' "$PROC_ROOT/$TARGET_PID/cgroup" 2>/dev/null || true)
     [[ -n "$line" ]] || return 1
     path=${line#0::}
     [[ "$path" == /* ]] || return 1
-    leaf="$SYS_ROOT/fs/cgroup${path%/}"
-    [[ -d "$leaf" ]] || return 1
+    leaf=""
+    while IFS=$'\t' read -r mount mount_root; do
+        [[ -n "$mount" && -n "$mount_root" ]] || continue
+        saw_mount=1
+        mounted_relative=$(cgroup_path_below_mount "$mount_root" "$path" 2>/dev/null || true)
+        [[ -n "$mounted_relative" ]] || continue
+        if [[ -d "$mount${mounted_relative%/}" ]]; then
+            leaf="$mount${mounted_relative%/}"
+            break
+        fi
+    done < <(v2_mount_details 2>/dev/null)
+    if [[ -z "$leaf" && "$saw_mount" == 0 && -d "$SYS_ROOT/fs/cgroup" ]]; then
+        mounted_relative=$(cgroup_path_below_mount / "$path" 2>/dev/null || true)
+        [[ -n "$mounted_relative" && -d "$SYS_ROOT/fs/cgroup${mounted_relative%/}" ]] && \
+            leaf="$SYS_ROOT/fs/cgroup${mounted_relative%/}"
+        mount="$SYS_ROOT/fs/cgroup"
+    fi
+    [[ -n "$leaf" && -n "$mount" ]] || return 1
     current=$leaf
-    while [[ "$current" == "$SYS_ROOT/fs/cgroup" || "$current" == "$SYS_ROOT/fs/cgroup"/* ]]; do
+    while [[ "$current" == "$mount" || "$current" == "$mount"/* ]]; do
         if ((level == 0)); then
             label=000-leaf
         else
@@ -661,7 +762,7 @@ discover_cgroup_v2() {
         fi
         relative="v2/$label"
         add_cgroup_layout v2 unified "$current" "$relative"
-        [[ "$current" != "$SYS_ROOT/fs/cgroup" ]] || break
+        [[ "$current" != "$mount" ]] || break
         parent=${current%/*}
         [[ "$parent" != "$current" ]] || break
         current=$parent
@@ -672,6 +773,7 @@ discover_cgroup_v2() {
 
 v1_controller_path() {
     local wanted=$1 line id controllers path item
+    local -a controller_items
     while IFS= read -r line; do
         IFS=: read -r id controllers path <<< "$line"
         [[ -n "$id" && -n "$controllers" && "$path" == /* ]] || continue
@@ -686,8 +788,10 @@ v1_controller_path() {
     return 1
 }
 
-v1_mount_path() {
-    local wanted=$1 line mount_point separator_index fs_type super_options option
+v1_mount_details() {
+    local wanted=$1 line mount_root mount_point separator_index fs_type
+    local super_options option found=0 field_index
+    local -a fields super_items fallback_mounts
     while IFS= read -r line; do
         read -r -a fields <<< "$line"
         separator_index=-1
@@ -698,6 +802,7 @@ v1_mount_path() {
             fi
         done
         ((separator_index >= 0 && separator_index + 3 < ${#fields[@]})) || continue
+        mount_root=${fields[3]}
         mount_point=${fields[4]}
         fs_type=${fields[$((separator_index + 1))]}
         super_options=${fields[$((separator_index + 3))]}
@@ -705,32 +810,41 @@ v1_mount_path() {
         IFS=, read -r -a super_items <<< "$super_options"
         for option in "${super_items[@]}"; do
             if [[ "$option" == "$wanted" ]]; then
-                case "$mount_point" in
-                    /sys/*) printf '%s%s\n' "$SYS_ROOT" "${mount_point#/sys}" ;;
-                    *) printf '%s\n' "$mount_point" ;;
-                esac
-                return 0
+                printf '%s\t%s\n' "$(map_cgroup_mount_point "$mount_point")" "$mount_root"
+                found=1
+                break
             fi
         done
     done < "$PROC_ROOT/$TARGET_PID/mountinfo"
-    for mount_point in \
-        "$SYS_ROOT/fs/cgroup/$wanted" \
-        "$SYS_ROOT/fs/cgroup/cpu,cpuacct" \
-        "$SYS_ROOT/fs/cgroup/cpuacct,cpu"; do
+    ((found == 0)) || return 0
+    fallback_mounts=("$SYS_ROOT/fs/cgroup/$wanted")
+    if [[ "$wanted" == cpu ]]; then
+        fallback_mounts+=("$SYS_ROOT/fs/cgroup/cpu,cpuacct" "$SYS_ROOT/fs/cgroup/cpuacct,cpu")
+    fi
+    for mount_point in "${fallback_mounts[@]}"; do
         [[ -d "$mount_point" ]] || continue
-        printf '%s\n' "$mount_point"
+        printf '%s\t/\n' "$mount_point"
         return 0
     done
     return 1
 }
 
 add_v1_controller_hierarchy() {
-    local controller=$1 cgroup_path mount leaf current parent level=0 label relative
+    local controller=$1 cgroup_path mount mount_root mounted_relative leaf current parent
+    local level=0 label relative
     cgroup_path=$(v1_controller_path "$controller" 2>/dev/null || true)
-    mount=$(v1_mount_path "$controller" 2>/dev/null || true)
-    [[ -n "$cgroup_path" && -n "$mount" ]] || return 1
-    leaf="$mount${cgroup_path%/}"
-    [[ -d "$leaf" ]] || return 1
+    [[ -n "$cgroup_path" ]] || return 1
+    leaf=""
+    while IFS=$'\t' read -r mount mount_root; do
+        [[ -n "$mount" && -n "$mount_root" ]] || continue
+        mounted_relative=$(cgroup_path_below_mount "$mount_root" "$cgroup_path" 2>/dev/null || true)
+        [[ -n "$mounted_relative" ]] || continue
+        if [[ -d "$mount${mounted_relative%/}" ]]; then
+            leaf="$mount${mounted_relative%/}"
+            break
+        fi
+    done < <(v1_mount_details "$controller" 2>/dev/null)
+    [[ -n "$leaf" && -n "$mount" ]] || return 1
     current=$leaf
     while [[ "$current" == "$mount" || "$current" == "$mount"/* ]]; do
         if ((level == 0)); then
@@ -764,7 +878,7 @@ copy_cgroup_files() {
     local prefix=$1 index version controller source relative filename
     local static_files dynamic_files
     static_files=(cpu.max memory.max pids.max cpu.cfs_quota_us cpu.cfs_period_us memory.limit_in_bytes)
-    dynamic_files=(cpu.stat memory.events pids.current pids.max pids.events pids.events.local cpu.pressure memory.pressure io.pressure)
+    dynamic_files=(cpu.stat memory.events memory.failcnt memory.oom_control pids.current pids.max pids.events pids.events.local cpu.pressure memory.pressure io.pressure)
     for ((index = 0; index < ${#CGROUP_SOURCES[@]}; index++)); do
         version=${CGROUP_VERSIONS[$index]}
         controller=${CGROUP_CONTROLLERS[$index]}
@@ -814,7 +928,7 @@ if [[ -n "$TARGET_PID" ]]; then
 fi
 
 collect_sample() {
-    local number=$1 sample_tmp sample_final current_start fd
+    local number=$1 sample_tmp sample_final current_start
     printf -v sample_final '%s/samples/%06d' "$FACT_ROOT" "$number"
     sample_tmp="$sample_final.tmp.$$"
     mkdir -p "$sample_tmp/target" "$sample_tmp/host" "$sample_tmp/pressure" \
@@ -838,11 +952,8 @@ collect_sample() {
         cp -- "$PROC_ROOT/$TARGET_PID/status" "$sample_tmp/target/status" 2>/dev/null || true
         cp -- "$PROC_ROOT/$TARGET_PID/stat" "$sample_tmp/target/stat" 2>/dev/null || true
         cp -- "$PROC_ROOT/$TARGET_PID/io" "$sample_tmp/target/io" 2>/dev/null || true
-        : > "$sample_tmp/target/fd-names.txt"
-        for fd in "$PROC_ROOT/$TARGET_PID/fd"/[0-9]*; do
-            [[ -e "$fd" ]] || continue
-            printf '%s\n' "${fd##*/}" >> "$sample_tmp/target/fd-names.txt"
-        done
+        collect_fd_names "$PROC_ROOT/$TARGET_PID/fd" \
+            "$sample_tmp/target/fd-names.txt" || true
     fi
     cp -- "$PROC_ROOT/meminfo" "$sample_tmp/host/proc-meminfo" 2>/dev/null || true
     cp -- "$PROC_ROOT/stat" "$sample_tmp/host/proc-stat" 2>/dev/null || true
@@ -866,7 +977,7 @@ collect_sample() {
     collect_manager_status "$sample_tmp/tomcat/manager-status.xml"
     if ((${#CGROUP_SOURCES[@]} > 0)); then
         local index source relative filename
-        local dynamic_files=(cpu.stat memory.events pids.current pids.max pids.events pids.events.local cpu.pressure memory.pressure io.pressure)
+        local dynamic_files=(cpu.stat memory.events memory.failcnt memory.oom_control pids.current pids.max pids.events pids.events.local cpu.pressure memory.pressure io.pressure)
         for ((index = 0; index < ${#CGROUP_SOURCES[@]}; index++)); do
             source=${CGROUP_SOURCES[$index]}
             relative=${CGROUP_RELATIVES[$index]}

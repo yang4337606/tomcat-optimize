@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from tomcat_diag.input import load_snapshot
+from tomcat_diag.input import _as_float, _as_int, load_snapshot
 
 
 GIB = 1024**3
@@ -13,6 +13,17 @@ class InputTests(unittest.TestCase):
         path = Path(root) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+
+    def test_non_finite_and_fractional_integer_facts_are_unknown(self):
+        for value in ("nan", "inf", "-inf", "1e309"):
+            with self.subTest(value=value):
+                self.assertIsNone(_as_float(value))
+                self.assertIsNone(_as_int(value))
+
+        self.assertIsNone(_as_int("1.9"))
+        self.assertEqual(_as_int("2.0"), 2)
+        self.assertIsNone(_as_int("9" * 10_000))
+        self.assertIsNone(_as_float("9" * 10_000))
 
     def test_normalizes_limits_cgroup_jvm_and_sample_deltas(self):
         with TemporaryDirectory() as directory:
@@ -163,6 +174,25 @@ class InputTests(unittest.TestCase):
         self.assertEqual(snapshot.request_count_delta, 500)
         self.assertEqual(snapshot.error_count_delta, 5)
         self.assertEqual(snapshot.processing_time_ms_delta, 30000)
+
+    def test_runtime_thread_samples_discard_unpaired_or_negative_values(self):
+        with TemporaryDirectory() as directory:
+            self.write(directory, "metadata.tsv", "sample_duration_seconds\t10\n")
+            self.write(
+                directory,
+                "samples.tsv",
+                "epoch\tthread_busy\tthread_max\n"
+                "100\t90\t\n"
+                "105\t\t100\n"
+                "110\t-1\t100\n"
+                "112\t101\t100\n"
+                "115\t50\t100\n",
+            )
+
+            snapshot = load_snapshot(Path(directory))
+
+        self.assertEqual(snapshot.thread_busy_samples, [101, 50])
+        self.assertEqual(snapshot.thread_max_samples, [100, 100])
 
     def test_runtime_connector_name_is_kept_for_old_tomcat_protocol_resolution(self):
         with TemporaryDirectory() as directory:

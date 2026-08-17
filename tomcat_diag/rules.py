@@ -716,12 +716,19 @@ def _jvm_memory_rule(snapshot: Snapshot) -> Finding:
 
 
 def _os_memory_rule(snapshot: Snapshot) -> Finding:
-    oom = (snapshot.cgroup_oom_delta or 0) + (snapshot.cgroup_oom_kill_delta or 0)
+    oom_deltas = (snapshot.cgroup_oom_delta, snapshot.cgroup_oom_kill_delta)
+    oom = sum(value or 0 for value in oom_deltas)
+    oom_evidence = oom if any(value is not None for value in oom_deltas) else "未知"
+    limit_failure_delta = snapshot.cgroup_memory_limit_fail_delta
+    limit_failures = limit_failure_delta or 0
     full_pressure = snapshot.memory_psi_full_delta_us
     duration = snapshot.sample_duration_seconds
     if oom > 0:
         status, confidence = "CONFIRMED", "HIGH"
         title = "系统或 cgroup 发生内存耗尽事件"
+    elif limit_failures > 0:
+        status, confidence = "CONFIRMED", "HIGH"
+        title = "cgroup v1 内存限制在采样期被触发"
     elif full_pressure and duration and full_pressure / (duration * 1_000_000) >= 0.01:
         status, confidence = "CONFIRMED", "HIGH"
         title = "采样期间存在显著内存阻塞"
@@ -740,7 +747,9 @@ def _os_memory_rule(snapshot: Snapshot) -> Finding:
             snapshot.process_swap_peak_bytes,
             snapshot.major_fault_delta,
             snapshot.memory_psi_full_delta_us,
+            snapshot.cgroup_oom_delta,
             snapshot.cgroup_oom_kill_delta,
+            snapshot.cgroup_memory_limit_fail_delta,
         )
     ):
         status, confidence = "OK", "MEDIUM"
@@ -749,20 +758,22 @@ def _os_memory_rule(snapshot: Snapshot) -> Finding:
         return _unknown(
             "OS-MEM-001", "OS/container", "系统内存压力",
             "缺少可用内存、fault、PSI 和 OOM 运行数据。",
-            "动态采样 MemAvailable、进程 Swap/major fault、memory PSI 和 cgroup events。",
+            "动态采样 MemAvailable、进程 Swap/major fault、memory PSI 和 cgroup 内存事件。",
         )
     evidence = (
         f"MemAvailable 最低={_format_bytes(snapshot.memory_available_min_bytes) if snapshot.memory_available_min_bytes is not None else '未知'}；"
         f"进程 Swap 峰值={_format_bytes(snapshot.process_swap_peak_bytes) if snapshot.process_swap_peak_bytes is not None else '未知'}；"
         f"major fault 增量={snapshot.major_fault_delta if snapshot.major_fault_delta is not None else '未知'}；"
-        f"memory PSI full 增量={full_pressure if full_pressure is not None else '未知'}us；OOM 事件增量={oom}。"
+        f"memory PSI full 增量={full_pressure if full_pressure is not None else '未知'}us；"
+        f"OOM 事件增量={oom_evidence}；cgroup v1 memory.failcnt 增量="
+        f"{limit_failure_delta if limit_failure_delta is not None else '未知'}。"
     )
     severity = "HIGH" if status == "CONFIRMED" else "MEDIUM" if status == "SUSPECTED" else "INFO"
     return _finding(
         "OS-MEM-001", "OS/container", status, severity, confidence, title, evidence,
         "持续回收或换页会增加请求延迟，OOM 会影响可用性。" if status != "OK" else "本次窗口未观察到内存资源竞争。",
         "关联 RSS、堆、页缓存和同 cgroup 进程定位来源；Swap 存在本身不是修改 swappiness 的依据。" if status != "OK" else "无需仅因存在 Swap 修改 vm.swappiness。",
-        "在代表性峰值验证 PSI、fault、RSS、OOM 与请求延迟。",
+        "在代表性峰值验证 PSI、fault、RSS、cgroup 内存事件、OOM 与请求延迟。",
     )
 
 

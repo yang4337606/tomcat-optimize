@@ -385,11 +385,12 @@ test_cgroup_v1_hierarchies_are_copied_without_aggregation() {
     rm -rf -- "$sys_root/fs/cgroup/demo"
     mkdir -p "$sys_root/fs/cgroup/cpu,cpuacct/demo" \
         "$sys_root/fs/cgroup/memory/demo" "$sys_root/fs/cgroup/pids/demo"
-    printf '2:cpu,cpuacct:/demo\n3:memory:/demo\n4:pids:/demo\n' > "$proc_root/$pid/cgroup"
+    printf '2:cpu,cpuacct:/tenant/demo\n3:memory:/tenant/demo\n4:pids:/tenant/demo\n' \
+        > "$proc_root/$pid/cgroup"
     printf '%s\n' \
-        '29 23 0:26 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct' \
-        '30 23 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory' \
-        '31 23 0:28 / /sys/fs/cgroup/pids rw - cgroup cgroup rw,pids' \
+        '29 23 0:26 /tenant /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct' \
+        '30 23 0:27 /tenant /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory' \
+        '31 23 0:28 /tenant /sys/fs/cgroup/pids rw - cgroup cgroup rw,pids' \
         > "$proc_root/$pid/mountinfo"
     printf '400000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.cfs_quota_us"
     printf '100000\n' > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.cfs_period_us"
@@ -403,6 +404,9 @@ test_cgroup_v1_hierarchies_are_copied_without_aggregation() {
     printf '100\n' > "$sys_root/fs/cgroup/pids/pids.max"
     printf '40\n' > "$sys_root/fs/cgroup/pids/demo/pids.current"
     printf 'max 2\n' > "$sys_root/fs/cgroup/pids/demo/pids.events"
+    printf '7\n' > "$sys_root/fs/cgroup/memory/demo/memory.failcnt"
+    printf 'oom_kill_disable 0\nunder_oom 0\noom_kill 1\n' \
+        > "$sys_root/fs/cgroup/memory/demo/memory.oom_control"
     printf 'nr_periods 10\nnr_throttled 2\nthrottled_time 1000000\n' \
         > "$sys_root/fs/cgroup/cpu,cpuacct/demo/cpu.stat"
     facts="$TEST_ROOT/cgroup-v1-facts"
@@ -427,6 +431,12 @@ test_cgroup_v1_hierarchies_are_copied_without_aggregation() {
     cmp "$sys_root/fs/cgroup/pids/demo/pids.events" \
         "$facts/samples/000000/cgroup/v1/pids/000-leaf/pids.events" || \
         fail 'v1 leaf pids events was transformed'
+    cmp "$sys_root/fs/cgroup/memory/demo/memory.failcnt" \
+        "$facts/samples/000000/cgroup/v1/memory/000-leaf/memory.failcnt" || \
+        fail 'v1 memory limit counter was not collected'
+    cmp "$sys_root/fs/cgroup/memory/demo/memory.oom_control" \
+        "$facts/samples/000000/cgroup/v1/memory/000-leaf/memory.oom_control" || \
+        fail 'v1 memory OOM counter was not collected'
 }
 
 test_cgroup_v1_cpu_does_not_alias_a_separate_cpuacct_hierarchy() {
@@ -455,6 +465,32 @@ test_cgroup_v1_cpu_does_not_alias_a_separate_cpuacct_hierarchy() {
     cmp "$sys_root/fs/cgroup/cpu/limited/cpu.cfs_quota_us" \
         "$facts/static/cgroup/v1/cpu/000-leaf/cpu.cfs_quota_us" || \
         fail 'separate cpuacct hierarchy was mistaken for the CPU controller'
+}
+
+test_cgroup_v2_uses_mountinfo_for_nonstandard_subtree_mounts() {
+    local root="$TEST_ROOT/cgroup-v2-subtree" pid=4961 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    mkdir -p "$sys_root/fs/cgroup/unified"
+    mv -- "$sys_root/fs/cgroup/demo" "$sys_root/fs/cgroup/unified/demo"
+    # A cgroup namespace reports this path relative to its namespace root,
+    # while mountinfo still exposes the underlying /tenant mount root.
+    printf '0::/demo\n' > "$proc_root/$pid/cgroup"
+    printf '%s\n' \
+        '29 23 0:26 /tenant /sys/fs/cgroup/unified rw - cgroup2 cgroup rw' \
+        > "$proc_root/$pid/mountinfo"
+    facts="$TEST_ROOT/cgroup-v2-subtree-facts"
+
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/cgroup-v2-subtree.out" \
+        2> "$TEST_ROOT/cgroup-v2-subtree.err"
+
+    assert_contains $'v2\tunified\t0\tv2/000-leaf' "$facts/static/cgroup/layout.tsv"
+    cmp "$sys_root/fs/cgroup/unified/demo/cpu.max" \
+        "$facts/static/cgroup/v2/000-leaf/cpu.max" || \
+        fail 'nonstandard cgroup2 subtree mount was not routed'
 }
 
 test_hybrid_cgroup_collects_v2_and_v1_controllers() {
@@ -519,6 +555,26 @@ EOF
     assert_contains 'changed during static collection' "$TEST_ROOT/pid-static-reuse.err"
 }
 
+test_missing_fd_directory_is_not_reported_as_zero_open_files() {
+    local root="$TEST_ROOT/missing-fd" pid=4962 values
+    local proc_root sys_root etc_root home base fake_bin facts
+    values=$(make_fake_environment "$root" "$pid")
+    IFS=$'\t' read -r proc_root sys_root etc_root home base fake_bin <<< "$values"
+    find "$proc_root/$pid/fd" -mindepth 1 -maxdepth 1 -delete
+    rmdir -- "$proc_root/$pid/fd"
+    facts="$TEST_ROOT/missing-fd-facts"
+
+    run_collector "$proc_root" "$sys_root" "$etc_root" "$fake_bin" \
+        --catalina-home "$home" --catalina-base "$base" --pid "$pid" \
+        --output-dir "$facts" > "$TEST_ROOT/missing-fd.out" \
+        2> "$TEST_ROOT/missing-fd.err"
+
+    [[ ! -e "$facts/samples/000000/target/fd-names.txt" ]] || \
+        fail 'missing fd directory was serialized as an empty successful fact'
+    assert_contains 'target FD directory could not be enumerated' \
+        "$facts/capabilities_missing.txt"
+}
+
 test_unreadable_process_start_time_is_rejected() {
     local root="$TEST_ROOT/pid-no-starttime" pid=4952 values
     local proc_root sys_root etc_root home base fake_bin facts exit_code
@@ -577,8 +633,10 @@ run_static() {
     test_multiple_and_non_tomcat_targets_are_rejected
     test_cgroup_v1_hierarchies_are_copied_without_aggregation
     test_cgroup_v1_cpu_does_not_alias_a_separate_cpuacct_hierarchy
+    test_cgroup_v2_uses_mountinfo_for_nonstandard_subtree_mounts
     test_hybrid_cgroup_collects_v2_and_v1_controllers
     test_pid_is_anchored_before_static_process_probes
+    test_missing_fd_directory_is_not_reported_as_zero_open_files
     test_unreadable_process_start_time_is_rejected
     test_failed_initial_target_snapshot_is_not_published
 }

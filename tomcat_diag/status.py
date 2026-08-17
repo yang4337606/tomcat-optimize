@@ -63,7 +63,7 @@ def format_status_lines(sample: StatusSample) -> str:
 
 
 def _integer(value: Optional[str]) -> Optional[int]:
-    if value is None:
+    if value is None or len(value) > 128:
         return None
     try:
         return int(value)
@@ -91,8 +91,16 @@ def parse_status_xml(payload: bytes) -> StatusSample:
         if _local_name(element.tag) == "memory":
             total = _integer(element.attrib.get("total"))
             free = _integer(element.attrib.get("free"))
-            if total is not None and free is not None and total >= free:
+            if (
+                total is not None
+                and free is not None
+                and total >= 0
+                and free >= 0
+                and total >= free
+            ):
                 heap_used = total - free
+            else:
+                warnings.append("status memory metrics are invalid")
 
     for connector in root.iter():
         if _local_name(connector.tag) != "connector":
@@ -103,7 +111,12 @@ def parse_status_xml(payload: bytes) -> StatusSample:
             if child_name == "threadInfo":
                 maximum = _integer(child.attrib.get("maxThreads"))
                 busy = _integer(child.attrib.get("currentThreadsBusy"))
-                if maximum is None or maximum <= 0 or busy is None:
+                if (
+                    maximum is None
+                    or maximum <= 0
+                    or busy is None
+                    or busy < 0
+                ):
                     warnings.append(f"connector {name} has invalid thread metrics")
                 else:
                     thread_candidates.append((busy / maximum, name, busy, maximum))
@@ -111,11 +124,15 @@ def parse_status_xml(payload: bytes) -> StatusSample:
                 request = _integer(child.attrib.get("requestCount"))
                 errors = _integer(child.attrib.get("errorCount"))
                 processing = _integer(child.attrib.get("processingTime"))
-                if None not in (request, errors, processing):
+                if None not in (request, errors, processing) and all(
+                    value >= 0 for value in (request, errors, processing)  # type: ignore[operator]
+                ):
                     request_count += request  # type: ignore[operator]
                     error_count += errors  # type: ignore[operator]
                     processing_time += processing  # type: ignore[operator]
                     saw_request_info = True
+                else:
+                    warnings.append(f"connector {name} has invalid request metrics")
 
     connector_name = None
     thread_busy = None

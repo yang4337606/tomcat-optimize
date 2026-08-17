@@ -334,6 +334,15 @@ class RuleTests(unittest.TestCase):
 
         self.assertEqual(item.status, "OK")
 
+    def test_cgroup_v1_memory_limit_failure_confirms_pressure(self):
+        item = finding_by_id(
+            evaluate(Snapshot(cgroup_memory_limit_fail_delta=2)),
+            "OS-MEM-001",
+        )
+
+        self.assertEqual((item.status, item.confidence), ("CONFIRMED", "HIGH"))
+        self.assertIn("memory.failcnt 增量=2", item.evidence)
+
     def test_cpu_throttling_with_pressure_is_confirmed(self):
         item = finding_by_id(
             evaluate(

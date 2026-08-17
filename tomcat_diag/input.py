@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
@@ -32,21 +33,33 @@ def _read_tsv_map(path: Path) -> Dict[str, str]:
 
 
 def _as_int(value: Optional[str]) -> Optional[int]:
-    if value is None or value.strip() in {"", "-", "unknown", "max", "unlimited"}:
+    if value is None:
+        return None
+    text = value.strip()
+    if text in {"", "-", "unknown", "max", "unlimited"}:
+        return None
+    if len(text) > 128:
+        return None
+    match = re.fullmatch(r"([+-]?\d+)(?:\.0+)?", text)
+    if not match:
         return None
     try:
-        return int(float(value.strip()))
-    except ValueError:
+        return int(match.group(1))
+    except (ValueError, OverflowError):
         return None
 
 
 def _as_float(value: Optional[str]) -> Optional[float]:
-    if value is None or value.strip() in {"", "-", "unknown", "max"}:
+    if value is None:
+        return None
+    text = value.strip()
+    if text in {"", "-", "unknown", "max"} or len(text) > 128:
         return None
     try:
-        return float(value.strip())
-    except ValueError:
+        parsed = float(text)
+    except (ValueError, OverflowError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _delta(rows: List[Dict[str, str]], key: str) -> Optional[int]:
@@ -54,7 +67,7 @@ def _delta(rows: List[Dict[str, str]], key: str) -> Optional[int]:
         return None
     first = _as_int(rows[0].get(key))
     last = _as_int(rows[-1].get(key))
-    if first is None or last is None or last < first:
+    if first is None or last is None or first < 0 or last < first:
         return None
     return last - first
 
@@ -63,7 +76,7 @@ def _values(rows: Iterable[Dict[str, str]], key: str) -> List[int]:
     result = []
     for row in rows:
         value = _as_int(row.get(key))
-        if value is not None:
+        if value is not None and value >= 0:
             result.append(value)
     return result
 
@@ -72,7 +85,7 @@ def _float_values(rows: Iterable[Dict[str, str]], key: str) -> List[float]:
     result = []
     for row in rows:
         value = _as_float(row.get(key))
-        if value is not None:
+        if value is not None and value >= 0:
             result.append(value)
     return result
 
@@ -84,12 +97,32 @@ def _max_paired_ratio(
     for row in rows:
         current = _as_int(row.get(current_key))
         limit = _as_int(row.get(limit_key))
-        if current is None or limit is None or limit <= 0:
+        if current is None or current < 0 or limit is None or limit <= 0:
             continue
         ratio = current / limit
         if best[2] is None or ratio > best[2]:
             best = current, limit, ratio
     return best
+
+
+def _paired_thread_samples(
+    rows: Iterable[Dict[str, str]],
+) -> tuple[List[int], List[int]]:
+    """Keep valid busy/max values paired within the same sample."""
+
+    pairs = []
+    for row in rows:
+        busy = _as_int(row.get("thread_busy"))
+        maximum = _as_int(row.get("thread_max"))
+        if (
+            busy is None
+            or maximum is None
+            or busy < 0
+            or maximum <= 0
+        ):
+            continue
+        pairs.append((busy, maximum))
+    return [pair[0] for pair in pairs], [pair[1] for pair in pairs]
 
 
 def _load_samples(path: Path) -> List[Dict[str, str]]:
@@ -362,6 +395,7 @@ def load_snapshot(input_dir: Path, catalina_base: Optional[Path] = None) -> Snap
     epochs = _float_values(rows, "epoch")
     if duration is None and len(epochs) >= 2:
         duration = max(0.0, epochs[-1] - epochs[0])
+    thread_busy_samples, thread_max_samples = _paired_thread_samples(rows)
 
     snapshot = Snapshot(
         metadata=metadata,
@@ -388,8 +422,8 @@ def load_snapshot(input_dir: Path, catalina_base: Optional[Path] = None) -> Snap
         cgroup_pids_events_delta=local_pids_events_delta,
         cgroup_pids_hierarchical_events_delta=hierarchical_pids_events_delta,
         active_connections_peak=max(_values(rows, "active_connections"), default=None),
-        thread_busy_samples=_values(rows, "thread_busy"),
-        thread_max_samples=_values(rows, "thread_max"),
+        thread_busy_samples=thread_busy_samples,
+        thread_max_samples=thread_max_samples,
         runtime_connector_names=_string_values(rows, "connector_name"),
         request_count_delta=_delta(rows, "request_count"),
         error_count_delta=_delta(rows, "error_count"),
@@ -408,6 +442,7 @@ def load_snapshot(input_dir: Path, catalina_base: Optional[Path] = None) -> Snap
         major_fault_delta=_delta(rows, "majflt"),
         cgroup_oom_delta=_delta(rows, "cgroup_oom"),
         cgroup_oom_kill_delta=_delta(rows, "cgroup_oom_kill"),
+        cgroup_memory_limit_fail_delta=_delta(rows, "cgroup_memory_limit_fail"),
         memory_psi_some_delta_us=_delta(rows, "memory_psi_some_total"),
         memory_psi_full_delta_us=_delta(rows, "memory_psi_full_total"),
         effective_cpu_cores=effective_cpu,
